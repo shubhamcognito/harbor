@@ -1,0 +1,683 @@
+//! The dock: items (pinned + running), layout, magnification, animation, input and drawing.
+use std::collections::HashSet;
+use std::time::Instant;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::backdrop::Backdrop;
+use crate::config::Config;
+use crate::gfx::{rect, rgba, Font, Gfx, Rect};
+use crate::running;
+use crate::shell::{self, Icon, Info};
+
+const GAP_B: f32 = 8.0; // space between the dock and the screen bottom (DIPs)
+const BOUNCE: f32 = 1.0; // launch bounce length in seconds (two hops)
+const WHITE: crate::gfx::Color = rgba(1.0, 1.0, 1.0, 0.95);
+
+/// Slightly under-damped spring: quick to follow, with a hint of overshoot.
+#[derive(Default)]
+struct Spring {
+    x: f32,
+    v: f32,
+}
+impl Spring {
+    fn at(x: f32) -> Self {
+        Self { x, v: 0.0 }
+    }
+    /// Advances toward `target`; returns true while still moving.
+    fn step(&mut self, target: f32, dt: f32) -> bool {
+        const K: f32 = 520.0;
+        const C: f32 = 37.0;
+        let mut t = dt;
+        while t > 0.0 {
+            let h = t.min(1.0 / 240.0);
+            self.v += (K * (target - self.x) - C * self.v) * h;
+            self.x += self.v * h;
+            t -= h;
+        }
+        if (target - self.x).abs() < 0.0005 && self.v.abs() < 0.005 {
+            self.x = target;
+            self.v = 0.0;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+struct Item {
+    path: String, // what we launch, and what dock.toml stores for pinned apps
+    key: String,  // icon cache key
+    name: String,
+    ids: Vec<String>,
+    icon: Icon,
+    pinned: bool,
+    windows: Vec<HWND>, // front-most first
+    scale: Spring,
+    bounce: f32,
+}
+impl Item {
+    fn new(path: String, info: Info, pinned: bool) -> Self {
+        Item { key: path.to_lowercase(), path, name: info.name, ids: info.ids, icon: info.icon, pinned, windows: Vec::new(), scale: Spring::at(1.0), bounce: 0.0 }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Hit {
+    Item(usize),
+    Bell,
+    Quick,
+    Clock,
+    Panel,
+    None,
+}
+
+/// Things to do outside the dock's borrow (they can re-enter the window procedure).
+pub enum Action {
+    Launch(String),
+    Activate(HWND),
+    Minimize(Vec<HWND>),
+    Close(Vec<HWND>),
+    WinKey(VIRTUAL_KEY),
+    Quit,
+}
+
+pub struct MenuInfo {
+    pub key: Option<String>,
+    pub pinned: bool,
+    pub windows: usize,
+    pub autohide: bool,
+}
+
+struct Press {
+    index: usize,
+    x0: f32,
+    dragging: bool,
+}
+
+struct Layout {
+    panel: Rect,
+    icons: Vec<Rect>,
+    divider: f32,
+    bell: Rect,
+    quick: Rect,
+    clock: Rect,
+    hot: Rect, // where the mouse counts as "on the dock"
+}
+
+fn contains(r: &Rect, x: f32, y: f32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn bounce_height(b: f32, s: f32) -> f32 {
+    if b <= 0.0 {
+        return 0.0;
+    }
+    let t = BOUNCE - b;
+    s * 0.45 * (std::f32::consts::PI * t / 0.5).sin().abs() * (1.0 - t * 0.35)
+}
+
+pub struct Dock {
+    hwnd: HWND,
+    cfg: Config,
+    missing: Vec<String>, // pinned entries not found on this PC; kept in dock.toml
+    items: Vec<Item>,
+    failed: HashSet<String>,
+    gfx: Option<Gfx>,
+    backdrop: Option<Backdrop>,
+    dpi: f32,
+    origin: (i32, i32),
+    win: (f32, f32), // window size in DIPs
+    mouse: Option<(f32, f32)>,
+    focus_x: f32,
+    inside: bool,
+    tracking: bool,
+    hide: Spring, // 0 = shown, 1 = hidden below the screen edge
+    hide_wait: f32,
+    press: Option<Press>,
+    menu_open: bool,
+    fullscreen: bool,
+    clock: String,
+    clock_w: f32,
+    region: Option<(u8, RECT)>,
+    last: Instant,
+    idle: bool,
+    dirty: bool,
+}
+
+impl Dock {
+    pub fn new(hwnd: HWND, cfg: Config, backdrop: Option<Backdrop>) -> Self {
+        let mut d = Dock {
+            hwnd,
+            missing: Vec::new(),
+            items: Vec::new(),
+            failed: HashSet::new(),
+            gfx: None,
+            backdrop,
+            dpi: 96.0,
+            origin: (0, 0),
+            win: (0.0, 0.0),
+            mouse: None,
+            focus_x: 0.0,
+            inside: false,
+            tracking: false,
+            hide: Spring::at(if cfg.autohide { 1.0 } else { 0.0 }),
+            hide_wait: 0.0,
+            press: None,
+            menu_open: false,
+            fullscreen: false,
+            clock: String::new(),
+            clock_w: 56.0,
+            region: None,
+            last: Instant::now(),
+            idle: true,
+            dirty: true,
+            cfg,
+        };
+        for p in d.cfg.apps.clone() {
+            match shell::describe(&shell::expand(&p)) {
+                Some(info) => d.items.push(Item::new(p, info, true)),
+                None => d.missing.push(p),
+            }
+        }
+        d.place();
+        d.tick_clock();
+        d.refresh();
+        d
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Covers the bottom of the main screen, tall enough for magnified icons and name labels.
+    pub fn place(&mut self) {
+        unsafe {
+            self.dpi = GetDpiForWindow(self.hwnd) as f32;
+            let sc = self.dpi / 96.0;
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY), &mut mi);
+            let m = mi.rcMonitor;
+            let (s, _, p) = self.metrics();
+            let h_dip = GAP_B + 2.0 * p + s * self.cfg.magnification.max(1.5) + 48.0;
+            let (w, h) = (m.right - m.left, (h_dip * sc).ceil() as i32);
+            self.origin = (m.left, m.bottom - h);
+            self.win = (w as f32 / sc, h as f32 / sc);
+            if !self.inside {
+                self.focus_x = self.win.0 / 2.0;
+            }
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), m.left, m.bottom - h, w, h, SWP_NOACTIVATE);
+            match &mut self.gfx {
+                Some(g) => {
+                    g.dpi = self.dpi;
+                    let _ = g.resize(w as u32, h as u32);
+                }
+                None => self.gfx = Gfx::new(self.hwnd, w as u32, h as u32, self.dpi, s).ok(),
+            }
+        }
+        self.region = None;
+        self.dirty = true;
+    }
+
+    /// Re-reads open windows and matches them to pinned apps; unpinned running apps join on the right.
+    pub fn refresh(&mut self) {
+        let wins = running::list(self.hwnd);
+        for it in &mut self.items {
+            it.windows.clear();
+        }
+        for w in wins {
+            if let Some(it) = self.items.iter_mut().find(|it| w.ids.iter().any(|id| it.ids.contains(id))) {
+                it.windows.push(w.hwnd);
+                continue;
+            }
+            let fail_key = w.ids.first().cloned().unwrap_or_default();
+            if self.failed.contains(&fail_key) {
+                continue;
+            }
+            match running_info(&w) {
+                Some((path, mut info)) => {
+                    info.ids.extend(w.ids.iter().cloned());
+                    let mut it = Item::new(path, info, false);
+                    it.windows.push(w.hwnd);
+                    self.items.push(it);
+                }
+                None => {
+                    self.failed.insert(fail_key);
+                }
+            }
+        }
+        self.items.retain(|it| it.pinned || !it.windows.is_empty());
+        self.fullscreen = running::foreground_fullscreen();
+        if let Some(p) = &self.press {
+            if p.index >= self.items.len() {
+                self.press = None;
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn tick_clock(&mut self) {
+        let s = shell::clock_text();
+        if s != self.clock {
+            self.clock_w = self.gfx.as_ref().map(|g| g.text_width(&s, Font::Label)).unwrap_or(56.0);
+            self.clock = s;
+            self.dirty = true;
+        }
+    }
+
+    fn metrics(&self) -> (f32, f32, f32) {
+        let s = self.cfg.icon_size;
+        (s, s * 0.18, s * 0.22) // icon, gap between icons, panel padding
+    }
+
+    fn tray_w(&self) -> f32 {
+        let (s, g, _) = self.metrics();
+        2.0 * g + 1.0 + 2.0 * s * 0.75 + if self.cfg.show_clock { self.clock_w + 8.0 } else { 0.0 }
+    }
+
+    /// Left edge of the first icon when nothing is magnified.
+    fn base_start(&self) -> f32 {
+        let (s, g, p) = self.metrics();
+        let n = self.items.len() as f32;
+        let icons = if n > 0.0 { n * (s + g) - g } else { 0.0 };
+        (self.win.0 - (2.0 * p + icons + self.tray_w())) / 2.0 + p
+    }
+
+    fn layout(&self) -> Layout {
+        let (s, g, p) = self.metrics();
+        let n = self.items.len();
+        let b0 = self.base_start();
+        let widths: Vec<f32> = self.items.iter().map(|it| s * it.scale.x).collect();
+        let mut lefts = Vec::with_capacity(n);
+        let mut acc = 0.0;
+        for w in &widths {
+            lefts.push(acc);
+            acc += w + g;
+        }
+        let icons_w = if n > 0 { acc - g } else { 0.0 };
+        // Map an unmagnified x to the magnified row, then shift the row so the point under the
+        // mouse stays under the mouse. Icons grow around the pointer like the macOS dock.
+        let map = |x: f32| {
+            if n == 0 || x <= b0 {
+                return x - b0;
+            }
+            let k = (((x - b0) / (s + g)) as usize).min(n - 1);
+            let off = x - b0 - k as f32 * (s + g);
+            if off <= s { lefts[k] + off / s * widths[k] } else { lefts[k] + widths[k] + off - s }
+        };
+        let r0 = self.focus_x - map(self.focus_x);
+        let ph = s + 2.0 * p;
+        let pb = self.win.1 - GAP_B + self.hide.x * (ph + GAP_B + 2.0);
+        let pt = pb - ph;
+        let icons: Vec<Rect> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                let (x, w) = (r0 + lefts[i], widths[i]);
+                let bottom = pb - p - bounce_height(it.bounce, s);
+                rect(x, bottom - w, x + w, bottom)
+            })
+            .collect();
+        let divider = r0 + icons_w + g;
+        let btn = s * 0.75;
+        let bell = rect(divider + 1.0 + g, pt + p, divider + 1.0 + g + btn, pb - p);
+        let quick = rect(bell.right, bell.top, bell.right + btn, bell.bottom);
+        let cw = if self.cfg.show_clock { self.clock_w + 4.0 } else { 0.0 };
+        let clock = rect(quick.right + 4.0, bell.top, quick.right + 4.0 + cw, bell.bottom);
+        let panel = rect(r0 - p, pt, r0 + icons_w + self.tray_w() + p, pb);
+        let top = icons.iter().map(|r| r.top).fold(pt, f32::min);
+        Layout { hot: rect(panel.left, top - 2.0, panel.right, self.win.1), panel, icons, divider, bell, quick, clock }
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Hit {
+        let l = self.layout();
+        if !contains(&l.hot, x, y) {
+            return Hit::None;
+        }
+        let g = self.metrics().1;
+        for (i, r) in l.icons.iter().enumerate() {
+            if x >= r.left - g / 2.0 && x < r.right + g / 2.0 && y >= r.top {
+                return Hit::Item(i);
+            }
+        }
+        if contains(&l.bell, x, y) {
+            Hit::Bell
+        } else if contains(&l.quick, x, y) {
+            Hit::Quick
+        } else if self.cfg.show_clock && contains(&l.clock, x, y) {
+            Hit::Clock
+        } else {
+            Hit::Panel
+        }
+    }
+
+    fn pinned_count(&self) -> usize {
+        self.items.iter().take_while(|it| it.pinned).count()
+    }
+
+    pub fn on_move(&mut self, x: f32, y: f32) {
+        if !self.tracking {
+            let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+            unsafe { let _ = TrackMouseEvent(&mut t); }
+            self.tracking = true;
+        }
+        self.mouse = Some((x, y));
+        let hidden = self.cfg.autohide && self.hide.x > 0.5;
+        self.inside = if hidden { y >= self.win.1 - 3.0 } else { contains(&self.layout().hot, x, y) } || self.press.is_some();
+        if self.inside && !hidden {
+            self.focus_x = x;
+        }
+        // Drag a pinned icon sideways to reorder.
+        if let Some((index, x0, dragging)) = self.press.as_ref().map(|p| (p.index, p.x0, p.dragging)) {
+            let start = !dragging && (x - x0).abs() > 6.0 && self.items[index].pinned;
+            if dragging || start {
+                let l = self.layout();
+                let target = (0..self.pinned_count())
+                    .min_by(|&a, &b| {
+                        let c = |i: usize| ((l.icons[i].left + l.icons[i].right) / 2.0 - x).abs();
+                        c(a).total_cmp(&c(b))
+                    })
+                    .unwrap_or(index);
+                if target != index {
+                    let it = self.items.remove(index);
+                    self.items.insert(target, it);
+                }
+                self.press = Some(Press { index: target, x0, dragging: true });
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn on_leave(&mut self) {
+        self.tracking = false;
+        self.mouse = None;
+        if self.press.is_none() {
+            self.inside = false;
+        }
+        self.dirty = true;
+    }
+
+    /// Returns true when the press should capture the mouse (it landed on an icon).
+    pub fn on_down(&mut self, x: f32, y: f32) -> bool {
+        if let Hit::Item(i) = self.hit(x, y) {
+            self.press = Some(Press { index: i, x0: x, dragging: false });
+            return true;
+        }
+        false
+    }
+
+    pub fn on_up(&mut self, x: f32, y: f32) -> Option<Action> {
+        let hit = self.hit(x, y);
+        self.dirty = true;
+        if let Some(p) = self.press.take() {
+            if p.dragging {
+                self.save();
+                return None;
+            }
+            return (hit == Hit::Item(p.index)).then(|| self.click(p.index)).flatten();
+        }
+        match hit {
+            Hit::Bell | Hit::Clock => Some(Action::WinKey(VK_N)),
+            Hit::Quick => Some(Action::WinKey(VK_A)),
+            _ => None,
+        }
+    }
+
+    /// Not running (or Shift held): launch and bounce. Front-most: minimize. Otherwise: bring it forward.
+    fn click(&mut self, i: usize) -> Option<Action> {
+        let fg = unsafe { GetForegroundWindow() };
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let it = &mut self.items[i];
+        if it.windows.is_empty() || shift {
+            it.bounce = BOUNCE;
+            Some(Action::Launch(it.path.clone()))
+        } else if it.windows.contains(&fg) {
+            Some(Action::Minimize(it.windows.clone()))
+        } else {
+            Some(Action::Activate(it.windows[0]))
+        }
+    }
+
+    pub fn menu_info(&mut self, x: f32, y: f32) -> MenuInfo {
+        self.menu_open = true;
+        self.press = None;
+        let item = match self.hit(x, y) {
+            Hit::Item(i) => self.items.get(i),
+            _ => None,
+        };
+        MenuInfo {
+            key: item.map(|it| it.key.clone()),
+            pinned: item.is_some_and(|it| it.pinned),
+            windows: item.map_or(0, |it| it.windows.len()),
+            autohide: self.cfg.autohide,
+        }
+    }
+
+    /// Menu commands: 1 new window, 2 keep in dock, 3 unpin, 4 close, 5 auto-hide, 6 quit.
+    pub fn menu_command(&mut self, key: Option<String>, cmd: u32) -> Option<Action> {
+        self.menu_open = false;
+        self.dirty = true;
+        let idx = key.and_then(|k| self.items.iter().position(|it| it.key == k));
+        match (cmd, idx) {
+            (1, Some(i)) => {
+                self.items[i].bounce = BOUNCE;
+                Some(Action::Launch(self.items[i].path.clone()))
+            }
+            (2, Some(i)) => {
+                let mut it = self.items.remove(i);
+                it.pinned = true;
+                let at = self.pinned_count();
+                self.items.insert(at, it);
+                self.save();
+                None
+            }
+            (3, Some(i)) => {
+                let mut it = self.items.remove(i);
+                it.pinned = false;
+                if !it.windows.is_empty() {
+                    let at = self.pinned_count();
+                    self.items.insert(at, it);
+                }
+                self.save();
+                None
+            }
+            (4, Some(i)) => Some(Action::Close(self.items[i].windows.clone())),
+            (5, _) => {
+                self.cfg.autohide = !self.cfg.autohide;
+                self.hide_wait = 0.5;
+                self.cfg.save();
+                None
+            }
+            (6, _) => Some(Action::Quit),
+            _ => None,
+        }
+    }
+
+    fn save(&mut self) {
+        self.cfg.apps = self.items.iter().filter(|it| it.pinned).map(|it| it.path.clone()).chain(self.missing.iter().cloned()).collect();
+        self.cfg.save();
+    }
+
+    /// One animation step. Returns true while something is still moving (keep calling every frame).
+    pub fn frame(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = if self.idle { 1.0 / 120.0 } else { (now - self.last).as_secs_f32().min(0.05) };
+        self.last = now;
+
+        let (s, g, _) = self.metrics();
+        let b0 = self.base_start();
+        let m = self.cfg.magnification;
+        let sigma2 = 2.0 * (s * 1.15).powi(2);
+        let magnify = self.inside && self.hide.x < 0.3 && !self.fullscreen && !self.menu_open;
+        let mut moving = false;
+        for (i, it) in self.items.iter_mut().enumerate() {
+            let target = if magnify {
+                let d = self.focus_x - (b0 + i as f32 * (s + g) + s / 2.0);
+                1.0 + (m - 1.0) * (-d * d / sigma2).exp() // Gaussian falloff around the pointer
+            } else {
+                1.0
+            };
+            moving |= it.scale.step(target, dt);
+            if it.bounce > 0.0 {
+                it.bounce = (it.bounce - dt).max(0.0);
+                moving = true;
+            }
+        }
+
+        let show = !self.fullscreen && (!self.cfg.autohide || self.inside || self.menu_open || self.press.is_some());
+        let hide_target = if show {
+            self.hide_wait = 0.5;
+            0.0
+        } else if self.hide_wait > 0.0 && !self.fullscreen {
+            self.hide_wait -= dt;
+            moving = true;
+            0.0
+        } else {
+            1.0
+        };
+        moving |= self.hide.step(hide_target, dt);
+
+        self.update_region(moving);
+        if moving || self.dirty {
+            self.dirty = false;
+            self.update_backdrop();
+            if self.render().is_err() {
+                // GPU reset or driver update: rebuild the device next frame.
+                self.gfx = None;
+                self.place();
+            }
+        }
+        self.idle = !moving;
+        moving
+    }
+
+    /// The window covers the whole bottom strip, so clicks only land on it where the dock is.
+    fn update_region(&mut self, moving: bool) {
+        let sc = self.dpi / 96.0;
+        let px = |v: f32| (v * sc).round() as i32;
+        let want: (u8, RECT) = if self.inside || moving || self.menu_open || self.press.is_some() {
+            (0, RECT::default())
+        } else if self.fullscreen {
+            (3, RECT::default())
+        } else {
+            let l = self.layout();
+            if self.cfg.autohide && self.hide.x > 0.5 {
+                (1, RECT { left: px(l.panel.left), top: px(self.win.1) - 2, right: px(l.panel.right), bottom: px(self.win.1) })
+            } else {
+                (2, RECT { left: px(l.panel.left), top: px(l.panel.top), right: px(l.panel.right) + 1, bottom: px(l.panel.bottom) + 1 })
+            }
+        };
+        if self.region == Some(want) {
+            return;
+        }
+        self.region = Some(want);
+        let (s, _, p) = self.metrics();
+        let r = want.1;
+        unsafe {
+            let rgn = match want.0 {
+                0 => None,
+                2 => {
+                    let d = px(p + s * 0.08) * 2;
+                    Some(CreateRoundRectRgn(r.left, r.top, r.right, r.bottom, d, d))
+                }
+                3 => Some(CreateRectRgn(0, 0, 0, 0)),
+                _ => Some(CreateRectRgn(r.left, r.top, r.right, r.bottom)),
+            };
+            SetWindowRgn(self.hwnd, rgn, true);
+        }
+    }
+
+    fn update_backdrop(&mut self) {
+        if self.backdrop.is_none() {
+            return;
+        }
+        let l = self.layout();
+        let (s, _, p) = self.metrics();
+        let sc = self.dpi / 96.0;
+        let px = |v: f32| (v * sc).round() as i32;
+        let r = RECT {
+            left: self.origin.0 + px(l.panel.left),
+            top: self.origin.1 + px(l.panel.top),
+            right: self.origin.0 + px(l.panel.right),
+            bottom: self.origin.1 + px(l.panel.bottom),
+        };
+        let visible = !self.fullscreen && self.hide.x < 0.98;
+        if let Some(b) = &mut self.backdrop {
+            b.set(r, px(p + s * 0.08), visible);
+        }
+    }
+
+    fn render(&mut self) -> windows::core::Result<()> {
+        let l = self.layout();
+        let (s, _, p) = self.metrics();
+        let hover = match self.mouse {
+            Some((x, y)) if self.inside && !self.menu_open => self.hit(x, y),
+            _ => Hit::None,
+        };
+        let dragging = self.press.as_ref().filter(|p| p.dragging).map(|p| p.index);
+        let blur = self.backdrop.is_some();
+        let Some(g) = self.gfx.as_mut() else { return Ok(()) };
+        for it in &self.items {
+            g.ensure_icon(&it.key, &it.icon)?;
+        }
+
+        g.begin()?;
+        let radius = p + s * 0.08;
+        g.fill_round(l.panel, radius, rgba(0.11, 0.11, 0.13, if blur { 0.38 } else { 0.62 }));
+        let edge = rect(l.panel.left + 0.5, l.panel.top + 0.5, l.panel.right - 0.5, l.panel.bottom - 0.5);
+        g.stroke_round(edge, radius, rgba(1.0, 1.0, 1.0, 0.18), 1.0);
+
+        for (i, (it, r)) in self.items.iter().zip(&l.icons).enumerate() {
+            g.icon(&it.key, *r, if dragging == Some(i) { 0.6 } else { 1.0 });
+            if !it.windows.is_empty() {
+                g.circle((r.left + r.right) / 2.0, l.panel.bottom - p * 0.42, 2.0, rgba(1.0, 1.0, 1.0, 0.85));
+            }
+        }
+
+        g.line(l.divider, l.panel.top + p, l.divider, l.panel.bottom - p, rgba(1.0, 1.0, 1.0, 0.22), 1.0);
+        let hl = rgba(1.0, 1.0, 1.0, 0.12);
+        for (h, r, glyph) in [(Hit::Bell, l.bell, "\u{EA8F}"), (Hit::Quick, l.quick, "\u{E701}")] {
+            if hover == h {
+                g.fill_round(r, 8.0, hl);
+            }
+            g.text(glyph, r, Font::Glyph, WHITE);
+        }
+        if self.cfg.show_clock {
+            if hover == Hit::Clock {
+                g.fill_round(l.clock, 8.0, hl);
+            }
+            g.text(&self.clock, l.clock, Font::Label, WHITE);
+        }
+
+        // App name above the hovered icon.
+        if let (Hit::Item(i), None) = (hover, dragging) {
+            let r = l.icons[i];
+            let name = &self.items[i].name;
+            let w = g.text_width(name, Font::Label) + 20.0;
+            let cx = ((r.left + r.right) / 2.0).clamp(w / 2.0 + 4.0, self.win.0 - w / 2.0 - 4.0);
+            let label = rect(cx - w / 2.0, r.top - 34.0, cx + w / 2.0, r.top - 8.0);
+            g.fill_round(label, 7.0, rgba(0.1, 0.1, 0.12, 0.88));
+            g.text(name, label, Font::Label, WHITE);
+        }
+        g.end()
+    }
+}
+
+/// Launch path and icon for a running app that isn't pinned: its Start menu entry if it has one, else its exe.
+fn running_info(w: &running::Win) -> Option<(String, Info)> {
+    if let Some(a) = &w.aumid {
+        let p = format!("shell:AppsFolder\\{a}");
+        if let Some(i) = shell::describe(&p) {
+            return Some((p, i));
+        }
+    }
+    let exe = w.exe.clone()?;
+    if exe.to_lowercase().ends_with("applicationframehost.exe") {
+        return None;
+    }
+    shell::describe(&exe).map(|i| (exe, i))
+}

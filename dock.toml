@@ -1,0 +1,16 @@
+# Rust Dock settings. Changes apply the next time the dock starts.
+icon_size = 48            # icon size in DIPs (24 to 128)
+magnification = 1.8        # how big icons grow under the mouse; 1.0 turns it off
+autohide = true             # slide the dock away until the mouse reaches the bottom edge
+blur = true                 # blurred see-through background
+show_clock = true
+start_with_windows = false   # true adds the dock to your startup apps; false removes it
+
+# Pinned apps, left to right. Single quotes keep backslashes as they are.
+# Works with .exe, .lnk, %ENV% variables and Store apps (shell:AppsFolder\<AppID>;
+# run Get-StartApps in PowerShell to list the IDs). Apps that aren't installed are skipped.
+apps = [
+  'C:\Windows\explorer.exe',
+  'shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App',
+  'shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel',
+]
