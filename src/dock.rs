@@ -735,7 +735,7 @@ impl Dock {
         };
         let visible = self.blur_on();
         if let Some(b) = &mut self.backdrop {
-            b.set(r, px(p + s * 0.08), visible);
+            b.set(r, px(p + s * 0.08), sc, visible);
         }
     }
 
