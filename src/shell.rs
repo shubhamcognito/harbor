@@ -126,10 +126,12 @@ pub fn set_autostart(on: bool) {
         if on {
             let Ok(exe) = std::env::current_exe() else { return };
             let wide: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain(Some(0)).collect();
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, key, w!("RustDock"), REG_SZ.0, Some(wide.as_ptr() as *const _), (wide.len() * 2) as u32);
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, key, w!("Harbor"), REG_SZ.0, Some(wide.as_ptr() as *const _), (wide.len() * 2) as u32);
         } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, w!("RustDock"));
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, w!("Harbor"));
         }
+        // The entry the dock used before it was renamed Harbor.
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, w!("RustDock"));
     }
 }
 

@@ -1,8 +1,9 @@
-# Rust Dock settings. Changes apply the next time the dock starts.
+# Harbor settings. Changes apply the next time the dock starts.
 icon_size = 48            # icon size in DIPs (24 to 128)
 magnification = 1.8        # how big icons grow under the mouse; 1.0 turns it off
 autohide = true             # slide the dock away until the mouse reaches the bottom edge
 blur = true                 # blurred see-through background
+glass = 'frosted'            # dock background: 'frosted' or 'liquid' (also in the right-click menu)
 show_clock = true
 show_battery = true         # battery icon and percentage (hidden on PCs without a battery)
 start_with_windows = false   # true adds the dock to your startup apps; false removes it
@@ -12,4 +13,8 @@ start_with_windows = false   # true adds the dock to your startup apps; false re
 # run Get-StartApps in PowerShell to list the IDs). Apps that aren't installed are skipped.
 apps = [
   'C:\Windows\explorer.exe',
+  'shell:AppsFolder\Brave.SR4ASHOR5YOX2ZSCCCIWA66PMY',
+  'C:\Users\Shubham\AppData\Local\Programs\Microsoft VS Code\Code.exe',
+  'C:\Program Files\WindowsApps\91750D7E.Slack_4.53.304.0_x64__8she8kybcnzg4\app\Slack.exe',
+  'C:\Program Files\WindowsApps\Claude_19.9903.1.0_x64__pzs8sxrjxfjjc\app\claude.exe',
 ]

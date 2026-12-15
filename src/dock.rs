@@ -56,12 +56,11 @@ struct Item {
     icon: Icon,
     pinned: bool,
     windows: Vec<HWND>, // front-most first
-    scale: Spring,
     bounce: f32,
 }
 impl Item {
     fn new(path: String, info: Info, pinned: bool) -> Self {
-        Item { key: path.to_lowercase(), path, name: info.name, ids: info.ids, icon: info.icon, pinned, windows: Vec::new(), scale: Spring::at(1.0), bounce: 0.0 }
+        Item { key: path.to_lowercase(), path, name: info.name, ids: info.ids, icon: info.icon, pinned, windows: Vec::new(), bounce: 0.0 }
     }
 }
 
@@ -69,6 +68,7 @@ impl Item {
 pub enum Hit {
     Start,
     Item(usize),
+    Overflow,
     Battery,
     Clock,
     Panel,
@@ -78,16 +78,19 @@ pub enum Hit {
 /// Things to do outside the dock's borrow (they can re-enter the window procedure).
 pub enum Action {
     Launch(String),
-    Activate(HWND),
+    /// Bring an app forward: its first window, or all of them if every one is minimized.
+    Activate(Vec<HWND>),
     Minimize(Vec<HWND>),
     Close(Vec<HWND>),
     WinKey(VIRTUAL_KEY),
     StartMenu,
+    TrayOverflow(HWND, i32, i32), // dock that asked, and where its ^ is: centre x, top y (screen pixels)
     Quit,
 }
 
 pub struct MenuInfo {
     pub key: Option<String>,
+    pub name: Option<String>,
     pub pinned: bool,
     pub windows: usize,
     pub autohide: bool,
@@ -104,7 +107,8 @@ struct Layout {
     start: Rect, // Windows button, left of the app icons
     icons: Vec<Rect>,
     divider: f32,
-    battery: Rect, // zero width when hidden
+    overflow: Rect, // ^: hidden tray icons
+    battery: Rect,  // zero width when hidden
     clock: Rect,
     hot: Rect, // where the mouse counts as "on the dock"
 }
@@ -139,7 +143,7 @@ pub struct Dock {
     inside: bool,
     tracking: bool,
     hide: Spring, // 0 = shown, 1 = hidden below the screen edge
-    start_scale: Spring, // magnification of the Windows button
+    mag: Spring, // strength of the magnification, 0 = none, 1 = full
     hide_wait: f32,
     press: Option<Press>,
     menu_open: bool,
@@ -149,6 +153,7 @@ pub struct Dock {
     battery: Option<shell::Battery>,
     battery_text: String,
     battery_text_w: f32,
+    overflow_open: Option<Instant>, // the hidden-icons flyout was opened from this dock, at this time
     region: Option<(u8, RECT)>,
     last: Instant,
     idle: bool,
@@ -174,7 +179,7 @@ impl Dock {
             inside: false,
             tracking: false,
             hide: Spring::at(if cfg.autohide { 1.0 } else { 0.0 }),
-            start_scale: Spring::at(1.0),
+            mag: Spring::at(0.0),
             hide_wait: 0.0,
             press: None,
             menu_open: false,
@@ -184,6 +189,7 @@ impl Dock {
             battery: None,
             battery_text: String::new(),
             battery_text_w: 32.0,
+            overflow_open: None,
             region: None,
             last: Instant::now(),
             idle: true,
@@ -335,6 +341,11 @@ impl Dock {
             self.dirty = true;
         }
         self.tick_battery();
+        // The flyout closes on its own (click elsewhere, Esc): stop holding the dock up once it's gone.
+        // It takes a moment to appear after the click, so give it a second first.
+        if self.overflow_open.is_some_and(|t| t.elapsed().as_secs_f32() > 1.0) && !crate::tray::flyout_visible() {
+            self.set_overflow(false);
+        }
     }
 
     /// Re-reads the battery (called every second with the clock; the call is cheap).
@@ -371,20 +382,27 @@ impl Dock {
         (s, s * 0.18, s * 0.22) // icon, gap between icons, panel padding
     }
 
-    /// Width of the battery + clock area, the gap between them included.
+    /// Width of the ^ button (hidden tray icons).
+    fn overflow_w(&self) -> f32 {
+        (self.metrics().0 * 0.6).round()
+    }
+
+    /// Width of the ^ + battery + clock area, the gaps between them included.
     fn tray_content_w(&self) -> f32 {
         let bw = self.battery_w();
         let cw = if self.cfg.show_clock { self.clock_w + 4.0 } else { 0.0 };
-        bw + cw + if bw > 0.0 && cw > 0.0 { 4.0 } else { 0.0 }
+        self.overflow_w() + if bw > 0.0 { 4.0 + bw } else { 0.0 } + if cw > 0.0 { 4.0 + cw } else { 0.0 }
     }
 
-    /// Divider plus the battery and clock; 0 when there's nothing to show there.
+    /// Divider plus the ^, battery and clock.
     fn tray_w(&self) -> f32 {
-        let content = self.tray_content_w();
-        if content == 0.0 {
-            return 0.0;
-        }
-        2.0 * self.metrics().1 + 1.0 + content
+        2.0 * self.metrics().1 + 1.0 + self.tray_content_w()
+    }
+
+    /// Called after the ^ was clicked: true while the flyout is open above this dock (keeps it shown).
+    pub fn set_overflow(&mut self, open: bool) {
+        self.overflow_open = open.then(Instant::now);
+        self.dirty = true;
     }
 
     /// Left edge of the row (the Windows button, then the apps) when nothing is magnified.
@@ -400,25 +418,35 @@ impl Dock {
         // Slot 0 is the Windows button, slot i + 1 is app i; they all magnify the same way.
         let n = self.items.len() + 1;
         let b0 = self.base_start();
-        let widths: Vec<f32> = std::iter::once(s * self.start_scale.x).chain(self.items.iter().map(|it| s * it.scale.x)).collect();
-        let mut lefts = Vec::with_capacity(n);
-        let mut acc = 0.0;
-        for w in &widths {
-            lefts.push(acc);
-            acc += w + g;
-        }
-        let icons_w = acc - g;
-        // Map an unmagnified x to the magnified row, then shift the row so the point under the
-        // mouse stays under the mouse. Icons grow around the pointer like the macOS dock.
-        let map = |x: f32| {
-            if x <= b0 {
-                return x - b0;
-            }
-            let k = (((x - b0) / (s + g)) as usize).min(n - 1);
-            let off = x - b0 - k as f32 * (s + g);
-            if off <= s { lefts[k] + off / s * widths[k] } else { lefts[k] + widths[k] + off - s }
+        // Like the macOS dock: an icon's size depends on how far its resting centre is from the
+        // pointer (a Gaussian), and everything is pushed away from the pointer by the room the icons
+        // between them grew. That push levels off with distance, so while the pointer moves across
+        // the middle the ends of the dock stay still and only the icons near the pointer glide; an
+        // end only pulls in as the pointer nears it. `mag` eases the whole effect in and out.
+        let m = self.cfg.magnification;
+        let a = self.mag.x.max(0.0) * (m - 1.0).max(0.0);
+        let sigma = magnify_sigma(s);
+        let size = |d: f32| s * (1.0 + a * (-d * d / (2.0 * sigma * sigma)).exp());
+        // Integral of the growth from the pointer to resting distance d; icons fill s of every s + g.
+        let reach = s / (s + g) * a * sigma * (std::f32::consts::PI / 2.0).sqrt();
+        let erf_push = |d: f32| reach * erf(d / (sigma * std::f32::consts::SQRT_2));
+        let fx = self.focus_x;
+        let rest_div = b0 + n as f32 * (s + g);
+        // Only the icons on each side of the pointer push outward: with the pointer past the row's end
+        // (over the tray, say) nothing there grew, so nothing moves.
+        let fix = -erf_push(rest_div - fx).min(0.0) - erf_push(b0 - fx).max(0.0);
+        let push = |d: f32| erf_push(d) + fix;
+        let slot = |k: usize| {
+            let c = b0 + k as f32 * (s + g) + s / 2.0;
+            let w = size(c - fx);
+            (c + push(c - fx) - w / 2.0, w) // left edge, width
         };
-        let r0 = self.focus_x - map(self.focus_x);
+        let slots: Vec<(f32, f32)> = (0..n).map(slot).collect();
+        let r0 = slots[0].0;
+        // The tray isn't magnified; it only moves along with the push at the divider.
+        let shift = push(rest_div - fx);
+        // Magnified icons also rise a little off the shelf.
+        let lift = |w: f32| if m > 1.0 { ((w / s - 1.0) / (m - 1.0)).clamp(0.0, 1.0) * p * 0.6 } else { 0.0 };
         let ph = s + 2.0 * p;
         let pb = self.win.1 - GAP_B + self.hide.x * (ph + GAP_B + 2.0);
         let pt = pb - ph;
@@ -427,22 +455,29 @@ impl Dock {
             .iter()
             .enumerate()
             .map(|(i, it)| {
-                let (x, w) = (r0 + lefts[i + 1], widths[i + 1]);
-                let bottom = pb - p - bounce_height(it.bounce, s);
+                let (x, w) = slots[i + 1];
+                let bottom = pb - p - lift(w) - bounce_height(it.bounce, s);
                 rect(x, bottom - w, x + w, bottom)
             })
             .collect();
-        let start = rect(r0, pb - p - widths[0], r0 + widths[0], pb - p);
-        let divider = r0 + icons_w + g;
+        let w0 = slots[0].1;
+        let sb = pb - p - lift(w0);
+        let start = rect(r0, sb - w0, r0 + w0, sb);
+        // Never closer to the last icon than the usual gap.
+        let last = slots[n - 1].0 + slots[n - 1].1;
+        let divider = (rest_div + shift.max(0.0)).max(last + g);
         let (tt, tb) = (pt + p, pb - p);
+        let ow = self.overflow_w();
+        let overflow = rect(divider + 1.0 + g, tt, divider + 1.0 + g + ow, tb);
         let bw = self.battery_w();
-        let battery = rect(divider + 1.0 + g, tt, divider + 1.0 + g + bw, tb);
+        let bx = overflow.right + if bw > 0.0 { 4.0 } else { 0.0 };
+        let battery = rect(bx, tt, bx + bw, tb);
         let cw = if self.cfg.show_clock { self.clock_w + 4.0 } else { 0.0 };
-        let cx = battery.right + if bw > 0.0 && cw > 0.0 { 4.0 } else { 0.0 };
+        let cx = battery.right + if cw > 0.0 { 4.0 } else { 0.0 };
         let clock = rect(cx, tt, cx + cw, tb);
-        let panel = rect(r0 - p, pt, r0 + icons_w + self.tray_w() + p, pb);
+        let panel = rect(r0.min(b0) - p, pt, divider - g + self.tray_w() + p, pb);
         let top = icons.iter().map(|r| r.top).fold(start.top.min(pt), f32::min);
-        Layout { hot: rect(panel.left, top - 2.0, panel.right, self.win.1), panel, start, icons, divider, battery, clock }
+        Layout { hot: rect(panel.left, top - 2.0, panel.right, self.win.1), panel, start, icons, divider, overflow, battery, clock }
     }
 
     fn hit(&self, x: f32, y: f32) -> Hit {
@@ -459,7 +494,9 @@ impl Dock {
                 return Hit::Item(i);
             }
         }
-        if self.battery.is_some() && contains(&l.battery, x, y) {
+        if contains(&l.overflow, x, y) {
+            Hit::Overflow
+        } else if self.battery.is_some() && contains(&l.battery, x, y) {
             Hit::Battery
         } else if self.cfg.show_clock && contains(&l.clock, x, y) {
             Hit::Clock
@@ -535,6 +572,14 @@ impl Dock {
         }
         match hit {
             Hit::Start => Some(Action::StartMenu),
+            Hit::Overflow => {
+                // Screen position of the ^: the flyout goes centred above it.
+                let l = self.layout();
+                let sc = self.dpi / 96.0;
+                let x = self.origin.0 + ((l.overflow.left + l.overflow.right) / 2.0 * sc).round() as i32;
+                let top = self.origin.1 + (l.panel.top * sc).round() as i32;
+                Some(Action::TrayOverflow(self.hwnd, x, top))
+            }
             Hit::Clock => Some(Action::WinKey(VK_N)),   // notifications and calendar
             Hit::Battery => Some(Action::WinKey(VK_A)), // Quick Settings, like the taskbar's battery icon
             _ => None,
@@ -552,7 +597,7 @@ impl Dock {
         } else if it.windows.contains(&fg) {
             Some(Action::Minimize(it.windows.clone()))
         } else {
-            Some(Action::Activate(it.windows[0]))
+            Some(Action::Activate(it.windows.clone()))
         }
     }
 
@@ -565,13 +610,15 @@ impl Dock {
         };
         MenuInfo {
             key: item.map(|it| it.key.clone()),
+            name: item.map(|it| it.name.clone()),
             pinned: item.is_some_and(|it| it.pinned),
             windows: item.map_or(0, |it| it.windows.len()),
             autohide: self.cfg.autohide,
         }
     }
 
-    /// Menu commands: 1 new window, 2 keep in dock, 3 unpin, 4 close, 5 auto-hide, 6 quit.
+    /// Menu commands: 1 new window, 2 keep in dock, 3 unpin, 4 close, 5 auto-hide, 6 quit,
+    /// 9 Task Manager.
     pub fn menu_command(&mut self, key: Option<String>, cmd: u32) -> Option<Action> {
         self.menu_open = false;
         self.dirty = true;
@@ -608,6 +655,7 @@ impl Dock {
                 None
             }
             (6, _) => Some(Action::Quit),
+            (9, _) => Some(Action::Launch("%SystemRoot%\\System32\\Taskmgr.exe".into())),
             _ => None,
         }
     }
@@ -624,32 +672,17 @@ impl Dock {
         let dt = if self.idle { 1.0 / 120.0 } else { (now - self.last).as_secs_f32().min(0.05) };
         self.last = now;
 
-        let (s, g, _) = self.metrics();
-        let b0 = self.base_start();
-        let m = self.cfg.magnification;
-        let sigma2 = 2.0 * (s * 1.15).powi(2);
+        // Magnification follows the pointer directly (see layout); only its strength eases in and out.
         let magnify = self.inside && self.hide.x < 0.3 && !self.fullscreen && !self.menu_open;
-        // Slot 0 is the Windows button, slot i + 1 is app i.
-        let grow = |slot: usize| {
-            if magnify {
-                let d = self.focus_x - (b0 + slot as f32 * (s + g) + s / 2.0);
-                1.0 + (m - 1.0) * (-d * d / sigma2).exp() // Gaussian falloff around the pointer
-            } else {
-                1.0
-            }
-        };
-        let start_target = grow(0);
-        let targets: Vec<f32> = (0..self.items.len()).map(|i| grow(i + 1)).collect();
-        let mut moving = self.start_scale.step(start_target, dt);
-        for (it, &target) in self.items.iter_mut().zip(&targets) {
-            moving |= it.scale.step(target, dt);
+        let mut moving = self.mag.step(if magnify { 1.0 } else { 0.0 }, dt);
+        for it in self.items.iter_mut() {
             if it.bounce > 0.0 {
                 it.bounce = (it.bounce - dt).max(0.0);
                 moving = true;
             }
         }
 
-        let show = !self.fullscreen && (!self.cfg.autohide || self.inside || self.menu_open || self.press.is_some());
+        let show = !self.fullscreen && (!self.cfg.autohide || self.inside || self.menu_open || self.press.is_some() || self.overflow_open.is_some());
         let hide_target = if show {
             self.hide_wait = 0.5;
             0.0
@@ -757,9 +790,7 @@ impl Dock {
 
         g.begin()?;
         let radius = p + s * 0.08;
-        g.fill_round(l.panel, radius, rgba(0.11, 0.11, 0.13, if blur { 0.38 } else { 0.62 }));
-        let edge = rect(l.panel.left + 0.5, l.panel.top + 0.5, l.panel.right - 0.5, l.panel.bottom - 0.5);
-        g.stroke_round(edge, radius, rgba(1.0, 1.0, 1.0, 0.18), 1.0);
+        draw_panel(g, l.panel, radius, blur);
 
         draw_start_logo(g, l.start);
 
@@ -774,6 +805,10 @@ impl Dock {
             g.line(l.divider, l.panel.top + p, l.divider, l.panel.bottom - p, rgba(1.0, 1.0, 1.0, 0.22), 1.0);
         }
         let hl = rgba(1.0, 1.0, 1.0, 0.12);
+        if hover == Hit::Overflow || self.overflow_open.is_some() {
+            g.fill_round(l.overflow, 8.0, hl);
+        }
+        draw_chevron(g, l.overflow, self.overflow_open.is_some());
         if let Some(b) = self.battery {
             let r = l.battery;
             if hover == Hit::Battery {
@@ -791,6 +826,7 @@ impl Dock {
         // App name above the hovered icon; battery details above the battery.
         let tip = match (hover, dragging) {
             (Hit::Start, None) => Some(("Start".to_string(), l.start)),
+            (Hit::Overflow, None) if self.overflow_open.is_none() => Some(("Show hidden icons".to_string(), l.overflow)),
             (Hit::Item(i), None) => Some((self.items[i].name.clone(), l.icons[i])),
             (Hit::Battery, None) => self.battery.map(|b| {
                 let state = if b.charging && b.percent >= 100 { "Fully charged" } else if b.charging { "Charging" } else { "On battery" };
@@ -830,6 +866,16 @@ fn draw_start_logo(g: &Gfx, r: Rect) {
 /// Battery like the Windows taskbar's: outlined body with a terminal nub, filled to the charge level,
 /// a bolt while plugged in, then the percentage. Green while charging, amber at 20% or below
 /// (or with energy saver on), red at 10% or below.
+/// The ^ of the hidden-icons button; flipped to v while the flyout is open.
+fn draw_chevron(g: &Gfx, r: Rect, open: bool) {
+    let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+    let w = ((r.right - r.left) * 0.22).max(4.0);
+    let h = w * 0.55 * if open { -1.0 } else { 1.0 };
+    let c = WHITE;
+    g.line(cx - w, cy + h, cx, cy - h, c, 1.6);
+    g.line(cx, cy - h, cx + w, cy + h, c, 1.6);
+}
+
 fn draw_battery(g: &Gfx, r: Rect, b: shell::Battery, text: &str, text_w: f32, bw: f32, bh: f32) {
     let nub = 2.0;
     let content = bw + nub + 5.0 + text_w;
@@ -889,4 +935,29 @@ fn running_info(w: &running::Win) -> Option<(String, Info)> {
         return None;
     }
     shell::describe(&exe).map(|i| (exe, i))
+}
+
+/// Width of the magnification's Gaussian falloff for an icon size.
+fn magnify_sigma(icon: f32) -> f32 {
+    icon * 1.15
+}
+
+/// Error function (Abramowitz & Stegun 7.1.26, error under 1.5e-7).
+fn erf(x: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
+    let y = 1.0 - (((((1.061_405_4 * t - 1.453_152_0) * t) + 1.421_413_7) * t - 0.284_496_7) * t + 0.254_829_6) * t * (-x * x).exp();
+    y.copysign(x)
+}
+
+/// The dock's background: a light, clear tint over the blurred desktop, so more of it shows through.
+fn draw_panel(g: &Gfx, r: Rect, radius: f32, blur: bool) {
+    let edge = rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5);
+    if blur {
+        g.fill_round(r, radius, rgba(0.10, 0.10, 0.12, 0.10));
+        g.fill_round_gradient(r, radius, (r.left, r.top), (r.left, r.bottom), &[(0.0, rgba(1.0, 1.0, 1.0, 0.12)), (1.0, rgba(1.0, 1.0, 1.0, 0.04))]);
+    } else {
+        // No blur behind (sliding, or blur = false): a denser panel keeps the icons readable.
+        g.fill_round(r, radius, rgba(0.16, 0.16, 0.18, 0.72));
+    }
+    g.stroke_round(edge, radius, rgba(1.0, 1.0, 1.0, 0.28), 1.0);
 }

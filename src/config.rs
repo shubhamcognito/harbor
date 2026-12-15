@@ -80,7 +80,7 @@ impl Config {
         let quote = |s: &String| if s.contains('\'') { format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")) } else { format!("'{s}'") };
         let apps: String = self.apps.iter().map(|a| format!("  {},\n", quote(a))).collect();
         let text = format!(
-            "# Rust Dock settings. Changes apply the next time the dock starts.\n\
+            "# Harbor settings. Changes apply the next time the dock starts.\n\
              icon_size = {}            # icon size in DIPs (24 to 128)\n\
              magnification = {}        # how big icons grow under the mouse; 1.0 turns it off\n\
              autohide = {}             # slide the dock away until the mouse reaches the bottom edge\n\

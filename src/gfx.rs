@@ -28,6 +28,12 @@ pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
 #[derive(Clone, Copy)]
 pub enum Font {
     Label,
+    /// Menu rows: left-aligned.
+    Menu,
+    /// The menu's title (the app's name): small and semibold, left-aligned.
+    MenuTitle,
+    /// The menu's Close button: semibold, centred.
+    Button,
 }
 
 pub struct Gfx {
@@ -39,6 +45,9 @@ pub struct Gfx {
     _visual: IDCompositionVisual,
     dwrite: IDWriteFactory,
     label: IDWriteTextFormat,
+    menu: IDWriteTextFormat,
+    menu_title: IDWriteTextFormat,
+    button: IDWriteTextFormat,
     icons: HashMap<String, ID2D1Bitmap1>,
     pub dpi: f32,
 }
@@ -82,9 +91,12 @@ impl Gfx {
             dcomp.Commit()?;
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let label = text_format(&dwrite, "Segoe UI", 13.0, DWRITE_FONT_WEIGHT_NORMAL)?;
+            let label = text_format(&dwrite, "Segoe UI", 13.0, DWRITE_FONT_WEIGHT_NORMAL, true)?;
+            let menu = text_format(&dwrite, "Segoe UI", 13.5, DWRITE_FONT_WEIGHT_NORMAL, false)?;
+            let menu_title = text_format(&dwrite, "Segoe UI", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let button = text_format(&dwrite, "Segoe UI", 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true)?;
 
-            Ok(Self { swapchain, dc, brush, dcomp, _target: target, _visual: visual, dwrite, label, icons: HashMap::new(), dpi })
+            Ok(Self { swapchain, dc, brush, dcomp, _target: target, _visual: visual, dwrite, label, menu, menu_title, button, icons: HashMap::new(), dpi })
         }
     }
 
@@ -156,6 +168,25 @@ impl Gfx {
         unsafe { self.dc.DrawRoundedRectangle(&rr, self.color(c), width, None) };
     }
 
+    /// A gradient from `from` to `to` (DIPs) through `stops` (position 0..1, color).
+    fn gradient(&self, from: (f32, f32), to: (f32, f32), stops: &[(f32, Color)]) -> Option<ID2D1LinearGradientBrush> {
+        let stops: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|&(position, color)| D2D1_GRADIENT_STOP { position, color }).collect();
+        unsafe {
+            let rt: &ID2D1RenderTarget = &self.dc; // the device context has its own 6-argument version
+            let coll = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: from.0, Y: from.1 }, endPoint: Vector2 { X: to.0, Y: to.1 } };
+            self.dc.CreateLinearGradientBrush(&props, None, &coll).ok()
+        }
+    }
+
+    /// Fills a rounded rectangle with a gradient running from `from` to `to`.
+    pub fn fill_round_gradient(&self, r: Rect, radius: f32, from: (f32, f32), to: (f32, f32), stops: &[(f32, Color)]) {
+        let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
+        if let Some(b) = self.gradient(from, to, stops) {
+            unsafe { self.dc.FillRoundedRectangle(&rr, &b) };
+        }
+    }
+
     pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, c: Color, width: f32) {
         unsafe { self.dc.DrawLine(Vector2 { X: x0, Y: y0 }, Vector2 { X: x1, Y: y1 }, self.color(c), width, None) };
     }
@@ -198,10 +229,13 @@ impl Gfx {
     fn format(&self, f: Font) -> &IDWriteTextFormat {
         match f {
             Font::Label => &self.label,
+            Font::Menu => &self.menu,
+            Font::MenuTitle => &self.menu_title,
+            Font::Button => &self.button,
         }
     }
 
-    /// Draws text centered in `r`.
+    /// Draws text in `r`, centred vertically; across, as the font says (centred or left).
     pub fn text(&self, s: &str, r: Rect, f: Font, c: Color) {
         let wide: Vec<u16> = s.encode_utf16().collect();
         unsafe { self.dc.DrawText(&wide, self.format(f), &r, self.color(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) };
@@ -218,10 +252,10 @@ impl Gfx {
     }
 }
 
-fn text_format(f: &IDWriteFactory, family: &str, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
+fn text_format(f: &IDWriteFactory, family: &str, size: f32, weight: DWRITE_FONT_WEIGHT, centred: bool) -> Result<IDWriteTextFormat> {
     unsafe {
         let tf = f.CreateTextFormat(&HSTRING::from(family), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""))?;
-        tf.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        tf.SetTextAlignment(if centred { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING })?;
         tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         Ok(tf)

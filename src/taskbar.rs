@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOW};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOW, SW_SHOWNA};
 
 static ORIGINAL_STATE: AtomicUsize = AtomicUsize::new(usize::MAX);
 static HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -63,6 +63,22 @@ pub fn enforce() {
             unsafe { let _ = ShowWindow(h, SW_HIDE); }
         }
     }
+}
+
+/// Shows the main taskbar (still slid away by auto-hide) while `f` runs, then hides it again.
+/// Its buttons can only be looked up while it's showing.
+pub fn peek<R>(f: impl FnOnce() -> R) -> R {
+    let hidden = HIDDEN.swap(false, Ordering::SeqCst); // keep on_shown/enforce from hiding it meanwhile
+    let main = tray_windows().first().copied();
+    if let (true, Some(h)) = (hidden, main) {
+        unsafe { let _ = ShowWindow(h, SW_SHOWNA); }
+    }
+    let r = f();
+    if let (true, Some(h)) = (hidden, main) {
+        unsafe { let _ = ShowWindow(h, SW_HIDE); }
+        HIDDEN.store(true, Ordering::SeqCst);
+    }
+    r
 }
 
 /// Safe to call many times (exit, Ctrl+C, panic): only the first call does work.

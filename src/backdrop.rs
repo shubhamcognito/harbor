@@ -44,7 +44,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 impl Backdrop {
     pub fn new(instance: HINSTANCE) -> Option<Self> {
         unsafe {
-            let class = w!("RustDockBackdrop");
+            let class = w!("HarborBackdrop");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(proc),

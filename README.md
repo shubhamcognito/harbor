@@ -1,13 +1,13 @@
 <<<<<<< HEAD
-# Rust Dock
+# Harbor
 
 A macOS-style dock for Windows that replaces the taskbar: sharp icons, magnification, running-app dots, a
 Start button, a battery indicator and a clock. Written in Rust, drawn on the GPU.
 
 ## Just run it
 
-1. Put `rust-dock.exe` and `dock.toml` in the same folder.
-2. Double-click `rust-dock.exe`. The taskbar hides and a dock appears at the bottom of every screen.
+1. Put `harbor.exe` and `dock.toml` in the same folder.
+2. Double-click `harbor.exe`. The taskbar hides and a dock appears at the bottom of every screen.
 3. Quit with **Ctrl+Alt+Q** or right-click the dock > **Quit dock**. The taskbar comes back as it was.
 
 Only one dock runs at a time. If the dock is force-closed (Task Manager) and the taskbar stays hidden,
@@ -17,10 +17,11 @@ start the dock again and quit it normally, or restart Windows Explorer.
 
 - **Click an app**: opens it if it isn't running, brings it forward if it is, minimizes it if it's already in front.
 - **Shift+click**: opens a new window of that app.
-- **Right-click an app**: open new window, keep in dock or remove from dock, close windows.
-- **Right-click anywhere on the dock**: turn auto-hide on or off, quit the dock.
+- **Right-click an app**: open new window, keep in dock or remove from dock. A big red **Close window** button sits at the bottom of the menu, right above the pointer.
+- **Right-click anywhere on the dock**: open Task Manager, turn auto-hide on or off, quit the dock.
 - **Drag a pinned icon sideways** to reorder. The order is saved to `dock.toml`.
 - **Windows button** (left end of the dock): opens Start, like the Windows key.
+- **^ button** (after the divider): hidden tray icons (OneDrive, Slack, VPN and other background apps), the same panel as the taskbar's ^. It opens above the dock on whichever screen you click; click again, or anywhere else, to close it.
 - **Clock**: notifications and calendar (same as Win+N).
 - **Battery**: quick settings for Wi-Fi, sound, brightness and battery (same as Win+A).
 - Running apps that aren't pinned appear after your pinned apps; a dot under an icon means it has open windows.
@@ -64,13 +65,15 @@ Dock\
 ├─ README.md         this file
 └─ src\
    ├─ main.rs        window, message loop, mouse input, menu, hotkey, startup and exit
+   ├─ menu.rs        the frosted right-click menu with the red Close button
    ├─ dock.rs        the dock itself: items, layout, magnification, animation, drawing
    ├─ gfx.rs         GPU drawing: Direct3D 11, Direct2D, DirectWrite and DirectComposition
    ├─ backdrop.rs    the blurred background window behind the dock
    ├─ running.rs     finds open app windows, focuses/minimizes/closes them, watches for changes
    ├─ shell.rs       app names and 256px icons, launching, Win+N / Win+A, clock text, startup entry
    ├─ config.rs      reads and writes dock.toml
-   └─ taskbar.rs     hides the Windows taskbar and restores it on exit
+   ├─ taskbar.rs     hides the Windows taskbar and restores it on exit
+   └─ tray.rs        opens the taskbar's hidden-icons flyout from the dock's ^ button
 ```
 
 If you have `src\apps.rs` from an earlier step, delete it; `shell.rs` replaces it.
@@ -81,7 +84,7 @@ If you have `src\apps.rs` from an earlier step, delete it; `shell.rs` replaces i
 cargo run --release
 ```
 
-The exe is built at `target\release\rust-dock.exe`. Copy it next to `dock.toml` to run it without Cargo.
+The exe is built at `target\release\harbor.exe`. Copy it next to `dock.toml` to run it without Cargo.
 A debug build (`cargo run`) keeps a console window open, which is handy for seeing errors.
 =======
 # harbor

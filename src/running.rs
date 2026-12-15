@@ -91,13 +91,37 @@ fn process_exe(h: HWND) -> Option<String> {
     }
 }
 
+/// Whether a minimized window was maximized before it was minimized (so it should come back maximized,
+/// as it does from the taskbar, rather than at its normal size, which is what SW_RESTORE gives).
+fn was_maximized(h: HWND) -> bool {
+    let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    unsafe { GetWindowPlacement(h, &mut wp).is_ok() && (wp.flags & WPF_RESTORETOMAXIMIZED) == WPF_RESTORETOMAXIMIZED }
+}
+
+/// Clicking an app in the dock: if all its windows are minimized (say, the dock just minimized
+/// them), bring them all back, each as it was; otherwise bring its first window forward.
+pub fn activate_app(windows: &[HWND]) {
+    let Some(&first) = windows.first() else { return };
+    unsafe {
+        if windows.iter().all(|&h| IsIconic(h).as_bool()) {
+            for &h in windows.iter().skip(1).rev() {
+                let _ = ShowWindowAsync(h, if was_maximized(h) { SW_SHOWMAXIMIZED } else { SW_SHOWNOACTIVATE });
+            }
+        }
+    }
+    activate(first);
+}
+
 pub fn activate(h: HWND) {
     unsafe {
-        if IsIconic(h).as_bool() {
-            let _ = ShowWindowAsync(h, SW_RESTORE);
+        let minimized = IsIconic(h).as_bool();
+        if minimized {
+            let _ = ShowWindowAsync(h, if was_maximized(h) { SW_SHOWMAXIMIZED } else { SW_RESTORE });
         }
         if !SetForegroundWindow(h).as_bool() || GetForegroundWindow() != h {
-            SwitchToThisWindow(h, true);
+            // With `true` (the Alt+Tab switch) Windows also restores a minimized window, at its normal
+            // size, which would undo the maximize above; that one only needs bringing forward.
+            SwitchToThisWindow(h, !minimized);
         }
     }
 }

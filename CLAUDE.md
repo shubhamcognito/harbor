@@ -1,11 +1,11 @@
-# rust-dock
+# Harbor
 
 macOS-style dock for Windows, written in Rust with the `windows` crate (Direct2D on DirectComposition).
 
 ## Build
 - On Windows use the MSVC toolchain: `rustup default stable-msvc` (needs Visual Studio Build Tools with "Desktop development with C++").
 - Do not use the GNU toolchain on Windows: the windows crate needs dlltool, which it lacks.
-- Run: `cargo run --release`. The exe is at `target\release\rust-dock.exe`.
+- Run: `cargo run --release`. The exe is at `target\release\harbor.exe`.
 - `dock.toml` holds settings and pinned apps; it is read from next to the exe, else the current folder.
 
 ## Notes
