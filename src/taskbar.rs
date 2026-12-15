@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, ShowWindow, SW_HIDE, SW_SHOW};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOW};
 
 static ORIGINAL_STATE: AtomicUsize = AtomicUsize::new(usize::MAX);
 static HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -43,6 +43,26 @@ pub fn hide() {
         unsafe { let _ = ShowWindow(h, SW_HIDE); }
     }
     HIDDEN.store(true, Ordering::SeqCst);
+}
+
+/// Explorer re-shows the taskbar now and then (after turning auto-hide on, display changes, waking up).
+/// Called when any window is shown: if it's a taskbar and we're hiding them, hide it again.
+pub fn on_shown(h: HWND) {
+    if HIDDEN.load(Ordering::SeqCst) && tray_windows().contains(&h) {
+        unsafe { let _ = ShowWindow(h, SW_HIDE); }
+    }
+}
+
+/// Safety net for a missed event: hides any taskbar that's visible while the dock runs.
+pub fn enforce() {
+    if !HIDDEN.load(Ordering::SeqCst) {
+        return;
+    }
+    for h in tray_windows() {
+        if unsafe { IsWindowVisible(h) }.as_bool() {
+            unsafe { let _ = ShowWindow(h, SW_HIDE); }
+        }
+    }
 }
 
 /// Safe to call many times (exit, Ctrl+C, panic): only the first call does work.

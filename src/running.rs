@@ -111,7 +111,8 @@ pub fn close(h: HWND) {
 }
 
 /// True when the foreground window is a borderless fullscreen app (video, game) on the main screen.
-pub fn foreground_fullscreen() -> bool {
+/// True when the app in front fills `monitor` (a video or game), so that screen's dock should get out of the way.
+pub fn foreground_fullscreen(monitor: HMONITOR) -> bool {
     unsafe {
         let h = GetForegroundWindow();
         if h.is_invalid() || IsZoomed(h).as_bool() || matches!(class_name(h).as_str(), "Progman" | "WorkerW") {
@@ -121,8 +122,11 @@ pub fn foreground_fullscreen() -> bool {
         if style & WS_CAPTION.0 == WS_CAPTION.0 {
             return false;
         }
+        if MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != monitor {
+            return false;
+        }
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() || mi.dwFlags & MONITORINFOF_PRIMARY == 0 {
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
             return false;
         }
         let mut r = RECT::default();
@@ -150,8 +154,11 @@ pub fn watch(hwnd: HWND) {
     }
 }
 
-unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _: u32, _: HWND, obj: i32, child: i32, _: u32, _: u32) {
+unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, obj: i32, child: i32, _: u32, _: u32) {
     if obj == OBJID_WINDOW.0 && child == CHILDID_SELF as i32 {
+        if event == EVENT_OBJECT_SHOW {
+            crate::taskbar::on_shown(hwnd); // Windows brought the taskbar back: hide it again
+        }
         // Coalesce bursts of events into one refresh 80 ms later.
         let _ = SetTimer(Some(HWND(NOTIFY.get() as *mut _)), REFRESH_TIMER, 80, None);
     }

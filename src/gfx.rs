@@ -1,7 +1,7 @@
 //! GPU drawing: D3D11 -> DXGI composition swapchain -> Direct2D, shown through DirectComposition.
 //! All coordinates are DIPs, so everything stays sharp at any display scale.
 use std::collections::HashMap;
-use windows::core::{w, Interface, Result, BOOL, HSTRING};
+use windows::core::{w, Interface, Result, HSTRING};
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -28,7 +28,6 @@ pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
 #[derive(Clone, Copy)]
 pub enum Font {
     Label,
-    Glyph,
 }
 
 pub struct Gfx {
@@ -40,17 +39,20 @@ pub struct Gfx {
     _visual: IDCompositionVisual,
     dwrite: IDWriteFactory,
     label: IDWriteTextFormat,
-    glyph: IDWriteTextFormat,
     icons: HashMap<String, ID2D1Bitmap1>,
     pub dpi: f32,
 }
 
 impl Gfx {
-    pub fn new(hwnd: HWND, w: u32, h: u32, dpi: f32, icon_size: f32) -> Result<Self> {
+    pub fn new(hwnd: HWND, w: u32, h: u32, dpi: f32) -> Result<Self> {
         unsafe {
             let mut d3d = None;
             D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None)?;
             let dxgi: IDXGIDevice = d3d.unwrap().cast()?;
+            // Queue at most one frame, so what we draw reaches the screen together with the blur window's moves.
+            if let Ok(d1) = dxgi.cast::<IDXGIDevice1>() {
+                let _ = d1.SetMaximumFrameLatency(1);
+            }
 
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -81,9 +83,8 @@ impl Gfx {
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let label = text_format(&dwrite, "Segoe UI", 13.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            let glyph = text_format(&dwrite, icon_font(&dwrite), (icon_size * 0.36).round(), DWRITE_FONT_WEIGHT_NORMAL)?;
 
-            Ok(Self { swapchain, dc, brush, dcomp, _target: target, _visual: visual, dwrite, label, glyph, icons: HashMap::new(), dpi })
+            Ok(Self { swapchain, dc, brush, dcomp, _target: target, _visual: visual, dwrite, label, icons: HashMap::new(), dpi })
         }
     }
 
@@ -164,6 +165,30 @@ impl Gfx {
         unsafe { self.dc.FillEllipse(&e, self.color(c)) };
     }
 
+    /// Fills a closed polygon, optionally outlined (used for the charging bolt).
+    pub fn polygon(&self, pts: &[(f32, f32)], fill: Color, outline: Option<(Color, f32)>) {
+        if pts.len() < 3 {
+            return;
+        }
+        unsafe {
+            let Ok(geo) = self.dc.GetFactory().and_then(|f| f.CreatePathGeometry()) else { return };
+            let Ok(sink) = geo.Open() else { return };
+            let v = |(x, y): (f32, f32)| Vector2 { X: x, Y: y };
+            sink.BeginFigure(v(pts[0]), D2D1_FIGURE_BEGIN_FILLED);
+            for &p in &pts[1..] {
+                sink.AddLine(v(p));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                return;
+            }
+            if let Some((c, w)) = outline {
+                self.dc.DrawGeometry(&geo, self.color(c), w, None);
+            }
+            self.dc.FillGeometry(&geo, self.color(fill), None);
+        }
+    }
+
     pub fn icon(&self, key: &str, r: Rect, opacity: f32) {
         if let Some(b) = self.icons.get(key) {
             unsafe { self.dc.DrawBitmap(b, Some(&r), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
@@ -173,7 +198,6 @@ impl Gfx {
     fn format(&self, f: Font) -> &IDWriteTextFormat {
         match f {
             Font::Label => &self.label,
-            Font::Glyph => &self.glyph,
         }
     }
 
@@ -202,20 +226,4 @@ fn text_format(f: &IDWriteFactory, family: &str, size: f32, weight: DWRITE_FONT_
         tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         Ok(tf)
     }
-}
-
-/// Windows 11's icon font, or Windows 10's if that's missing.
-fn icon_font(f: &IDWriteFactory) -> &'static str {
-    unsafe {
-        let mut coll = None;
-        if f.GetSystemFontCollection(&mut coll, false).is_ok() {
-            if let Some(c) = coll {
-                let (mut i, mut exists) = (0u32, BOOL(0));
-                if c.FindFamilyName(w!("Segoe Fluent Icons"), &mut i, &mut exists).is_ok() && exists.as_bool() {
-                    return "Segoe Fluent Icons";
-                }
-            }
-        }
-    }
-    "Segoe MDL2 Assets"
 }

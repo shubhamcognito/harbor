@@ -1,4 +1,4 @@
-//! Rust Dock: a macOS-style dock for Windows that replaces the taskbar.
+//! Rust Dock: a macOS-style dock for Windows that replaces the taskbar, one dock on every screen.
 //! Ctrl+Alt+Q or right-click > Quit dock exits and brings the taskbar back.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // console only in debug builds
 
@@ -28,15 +28,65 @@ const HOTKEY_QUIT: i32 = 1;
 const T_CLOCK: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const T_POLL: usize = 3;
+const T_SCREENS: usize = 4;
+const DOCK_CLASS: PCWSTR = w!("RustDock");
+const HOST_CLASS: PCWSTR = w!("RustDockHost");
 
 thread_local! {
-    static DOCK: RefCell<Option<Dock>> = const { RefCell::new(None) };
+    /// One dock per screen.
+    static DOCKS: RefCell<Vec<Dock>> = const { RefCell::new(Vec::new()) };
+    /// Hidden window that owns the timers, the quit hotkey and screen-change messages, so docks can come and go.
+    static HOST: Cell<isize> = const { Cell::new(0) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    /// Mouse messages that arrived while the docks were busy: (window, message, wparam, lparam).
+    static DEFERRED: RefCell<Vec<(isize, u32, usize, isize)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Runs `f` on the dock unless it's already in use further up the stack (re-entrant messages).
-fn with_dock<R>(f: impl FnOnce(&mut Dock) -> R) -> Option<R> {
-    DOCK.with(|d| d.try_borrow_mut().ok().and_then(|mut d| d.as_mut().map(f)))
+fn host() -> HWND {
+    HWND(HOST.get() as *mut _)
+}
+
+/// Runs `f` on the dock that owns `hwnd`, unless the docks are already in use further up the stack
+/// (re-entrant messages).
+fn with_dock<R>(hwnd: HWND, f: impl FnOnce(&mut Dock) -> R) -> Option<R> {
+    DOCKS.with(|d| d.try_borrow_mut().ok().and_then(|mut v| v.iter_mut().find(|d| d.hwnd() == hwnd).map(f)))
+}
+
+/// True while a dock is busy further up the stack. Shell calls made while refreshing (app icons, window
+/// properties) can pump messages, so mouse input may arrive then; it's put aside instead of being lost.
+fn docks_busy() -> bool {
+    DOCKS.with(|d| d.try_borrow_mut().is_err())
+}
+
+/// Hands the mouse messages put aside while the docks were busy back to the queue.
+/// Returns true if there were any.
+fn repost_deferred() -> bool {
+    let msgs = DEFERRED.take();
+    for &(h, m, wp, lp) in &msgs {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), m, WPARAM(wp), LPARAM(lp));
+        }
+    }
+    !msgs.is_empty()
+}
+
+fn with_all(mut f: impl FnMut(&mut Dock)) {
+    DOCKS.with(|d| {
+        if let Ok(mut v) = d.try_borrow_mut() {
+            v.iter_mut().for_each(&mut f);
+        }
+    });
+}
+
+/// After one dock wrote dock.toml (pin, unpin, reorder, auto-hide), the docks on the other screens load it too.
+fn sync_settings(from: HWND) {
+    if with_dock(from, |d| d.take_saved()) == Some(true) {
+        with_all(|d| {
+            if d.hwnd() != from {
+                d.reload(config::Config::load());
+            }
+        });
+    }
 }
 
 fn dips(hwnd: HWND, lp: LPARAM) -> (f32, f32) {
@@ -44,21 +94,22 @@ fn dips(hwnd: HWND, lp: LPARAM) -> (f32, f32) {
     ((lp.0 & 0xFFFF) as i16 as f32 / s, ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / s)
 }
 
-fn perform(hwnd: HWND, a: Action) {
+fn perform(a: Action) {
     match a {
         Action::Launch(p) => shell::launch(&p),
         Action::Activate(h) => running::activate(h),
         Action::Minimize(v) => v.into_iter().for_each(running::minimize),
         Action::Close(v) => v.into_iter().for_each(running::close),
         Action::WinKey(vk) => shell::win_key(vk),
+        Action::StartMenu => shell::start_menu(),
         Action::Quit => unsafe {
-            let _ = DestroyWindow(hwnd);
+            let _ = DestroyWindow(host());
         },
     }
 }
 
 fn show_menu(hwnd: HWND, x: f32, y: f32) {
-    let Some(info) = with_dock(|d| d.menu_info(x, y)) else { return };
+    let Some(info) = with_dock(hwnd, |d| d.menu_info(x, y)) else { return };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let add = |id: usize, text: &str, flags: MENU_ITEM_FLAGS| {
@@ -82,28 +133,35 @@ fn show_menu(hwnd: HWND, x: f32, y: f32) {
         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_CENTERALIGN, pt.x, pt.y - 8, None, hwnd, None);
         let _ = DestroyMenu(menu);
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        if let Some(Some(a)) = with_dock(|d| d.menu_command(info.key, cmd.0 as u32)) {
-            perform(hwnd, a);
+        let action = with_dock(hwnd, |d| d.menu_command(info.key, cmd.0 as u32)).flatten();
+        sync_settings(hwnd);
+        if let Some(a) = action {
+            perform(a);
         }
     }
 }
 
-extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+/// Messages for one dock window: mouse input and redraws.
+extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP) && docks_busy() {
+        DEFERRED.with(|d| d.borrow_mut().push((hwnd.0 as isize, msg, wp.0, lp.0)));
+        return LRESULT(0);
+    }
     unsafe {
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize), // clicking the dock never steals focus
             WM_MOUSEMOVE => {
                 let (x, y) = dips(hwnd, lp);
-                with_dock(|d| d.on_move(x, y));
+                with_dock(hwnd, |d| d.on_move(x, y));
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                with_dock(|d| d.on_leave());
+                with_dock(hwnd, |d| d.on_leave());
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = dips(hwnd, lp);
-                if with_dock(|d| d.on_down(x, y)) == Some(true) {
+                if with_dock(hwnd, |d| d.on_down(x, y)) == Some(true) {
                     SetCapture(hwnd);
                 }
                 LRESULT(0)
@@ -111,8 +169,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_LBUTTONUP => {
                 let (x, y) = dips(hwnd, lp);
                 let _ = ReleaseCapture();
-                if let Some(Some(a)) = with_dock(|d| d.on_up(x, y)) {
-                    perform(hwnd, a);
+                let action = with_dock(hwnd, |d| d.on_up(x, y)).flatten();
+                sync_settings(hwnd); // dragging a pinned icon saves the new order
+                if let Some(a) = action {
+                    perform(a);
                 }
                 LRESULT(0)
             }
@@ -121,31 +181,49 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 show_menu(hwnd, x, y);
                 LRESULT(0)
             }
-            WM_TIMER => {
-                match wp.0 {
-                    running::REFRESH_TIMER => {
-                        let _ = KillTimer(Some(hwnd), running::REFRESH_TIMER);
-                        with_dock(|d| d.refresh());
-                    }
-                    T_POLL => {
-                        with_dock(|d| d.refresh());
-                    }
-                    T_CLOCK => {
-                        with_dock(|d| d.tick_clock());
-                    }
-                    _ => {}
-                }
-                LRESULT(0)
-            }
             WM_DPICHANGED | WM_DISPLAYCHANGE => {
-                with_dock(|d| d.place());
+                with_dock(hwnd, |d| d.place());
                 LRESULT(0)
             }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 BeginPaint(hwnd, &mut ps);
                 let _ = EndPaint(hwnd, &ps);
-                with_dock(|d| d.mark_dirty());
+                with_dock(hwnd, |d| d.mark_dirty());
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+/// Messages for the hidden host window: timers for every dock, quitting, screens and Explorer changing.
+extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_TIMER => {
+                match wp.0 {
+                    running::REFRESH_TIMER => {
+                        let _ = KillTimer(Some(hwnd), running::REFRESH_TIMER);
+                        with_all(|d| d.refresh());
+                    }
+                    T_POLL => {
+                        taskbar::enforce();
+                        with_all(|d| d.refresh());
+                    }
+                    T_CLOCK => with_all(|d| d.tick_clock()),
+                    T_SCREENS => {
+                        let _ = KillTimer(Some(hwnd), T_SCREENS);
+                        build_docks();
+                        taskbar::enforce();
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            // A screen was added, removed or changed resolution. These come in bursts: rebuild once things settle.
+            WM_DISPLAYCHANGE => {
+                SetTimer(Some(hwnd), T_SCREENS, 600, None);
                 LRESULT(0)
             }
             WM_HOTKEY if wp.0 as i32 == HOTKEY_QUIT => {
@@ -170,6 +248,67 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+}
+
+fn screens() -> Vec<HMONITOR> {
+    unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+        unsafe { (*(lp.0 as *mut Vec<HMONITOR>)).push(m) };
+        TRUE
+    }
+    let mut v: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut v as *mut _ as isize));
+    }
+    v
+}
+
+/// (Re)creates one dock per connected screen.
+fn build_docks() {
+    for d in DOCKS.take() {
+        d.destroy();
+    }
+    let instance: HINSTANCE = match unsafe { GetModuleHandleW(None) } {
+        Ok(m) => m.into(),
+        Err(_) => return,
+    };
+    let mut docks = Vec::new();
+    for m in screens() {
+        let cfg = config::Config::load();
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            let _ = GetMonitorInfoW(m, &mut mi);
+        }
+        let r = mi.rcMonitor;
+        let backdrop = if cfg.blur { backdrop::Backdrop::new(instance) } else { None };
+        let created = unsafe {
+            CreateWindowExW(
+                // NOREDIRECTIONBITMAP: DirectComposition gives true per-pixel alpha.
+                // TOOLWINDOW: not in Alt+Tab. NOACTIVATE: never takes focus. TOPMOST: above apps.
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                DOCK_CLASS,
+                w!("Rust Dock"),
+                WS_POPUP,
+                r.left, r.bottom - 100, 100, 100, // start on its own screen, so it gets that screen's scale
+                backdrop.as_ref().map(|b| b.hwnd), // owned by the blur window, so it stays above it
+                None,
+                Some(instance),
+                None,
+            )
+        };
+        let Ok(hwnd) = created else {
+            if let Some(b) = &backdrop {
+                unsafe {
+                    let _ = DestroyWindow(b.hwnd);
+                }
+            }
+            continue;
+        };
+        docks.push(Dock::new(hwnd, m, cfg, backdrop));
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+    DOCKS.set(docks);
 }
 
 extern "system" fn on_console_ctrl(_: u32) -> BOOL {
@@ -199,16 +338,11 @@ fn main() -> Result<()> {
     result
 }
 
-fn run() -> Result<()> {
+fn register(instance: HINSTANCE, class: PCWSTR, proc: WNDPROC) -> Result<()> {
     unsafe {
-        let cfg = config::Config::load();
-        shell::set_autostart(cfg.start_with_windows);
-
-        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = w!("RustDock");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wndproc),
+            lpfnWndProc: proc,
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: class,
@@ -217,30 +351,29 @@ fn run() -> Result<()> {
         if RegisterClassExW(&wc) == 0 {
             return Err(windows::core::Error::from_thread());
         }
+    }
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    unsafe {
+        shell::set_autostart(config::Config::load().start_with_windows);
+
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        register(instance, DOCK_CLASS, Some(dock_proc))?;
+        register(instance, HOST_CLASS, Some(host_proc))?;
         TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
 
-        let backdrop = if cfg.blur { backdrop::Backdrop::new(instance) } else { None };
-        let hwnd = CreateWindowExW(
-            // NOREDIRECTIONBITMAP: DirectComposition gives true per-pixel alpha.
-            // TOOLWINDOW: not in Alt+Tab. NOACTIVATE: never takes focus. TOPMOST: above apps.
-            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            class,
-            w!("Rust Dock"),
-            WS_POPUP,
-            0, 0, 100, 100,
-            backdrop.as_ref().map(|b| b.hwnd), // owned by the blur window, so it stays above it
-            None,
-            Some(instance),
-            None,
-        )?;
+        // Never shown, but a real top-level window so it hears screen changes and Explorer restarts.
+        let host = CreateWindowExW(WS_EX_TOOLWINDOW, HOST_CLASS, w!("Rust Dock host"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None)?;
+        HOST.set(host.0 as isize);
 
-        DOCK.set(Some(Dock::new(hwnd, cfg, backdrop)));
-        let _ = RegisterHotKey(Some(hwnd), HOTKEY_QUIT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q' as u32);
-        running::watch(hwnd);
-        SetTimer(Some(hwnd), T_CLOCK, 1000, None);
-        SetTimer(Some(hwnd), T_POLL, 3000, None); // safety net in case a window event is missed
+        build_docks();
+        let _ = RegisterHotKey(Some(host), HOTKEY_QUIT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q' as u32);
+        running::watch(host);
+        SetTimer(Some(host), T_CLOCK, 1000, None);
+        SetTimer(Some(host), T_POLL, 3000, None); // safety net in case a window event is missed
         taskbar::hide();
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
         // Animate at the display's refresh rate while something moves; sleep otherwise.
         let mut msg = MSG::default();
@@ -252,11 +385,18 @@ fn run() -> Result<()> {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            if !with_dock(|d| d.frame()).unwrap_or(false) {
+            if repost_deferred() {
+                continue; // handle them now that the docks are free
+            }
+            let mut moving = false;
+            with_all(|d| moving |= d.frame());
+            if !moving {
                 let _ = WaitMessage();
             }
         }
-        DOCK.set(None);
+        for d in DOCKS.take() {
+            d.destroy();
+        }
     }
     Ok(())
 }

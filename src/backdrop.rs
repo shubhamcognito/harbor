@@ -31,6 +31,11 @@ pub struct Backdrop {
 }
 
 extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Moving onto a screen with another scale: Windows' default would resize the window by the scale ratio,
+    // which leaves a mismatched rectangle behind the dock. The dock sizes it in pixels itself.
+    if m == WM_DPICHANGED {
+        return LRESULT(0);
+    }
     unsafe { DefWindowProcW(h, m, wp, lp) }
 }
 

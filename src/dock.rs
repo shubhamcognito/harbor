@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -67,9 +67,9 @@ impl Item {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hit {
+    Start,
     Item(usize),
-    Bell,
-    Quick,
+    Battery,
     Clock,
     Panel,
     None,
@@ -82,6 +82,7 @@ pub enum Action {
     Minimize(Vec<HWND>),
     Close(Vec<HWND>),
     WinKey(VIRTUAL_KEY),
+    StartMenu,
     Quit,
 }
 
@@ -100,10 +101,10 @@ struct Press {
 
 struct Layout {
     panel: Rect,
+    start: Rect, // Windows button, left of the app icons
     icons: Vec<Rect>,
     divider: f32,
-    bell: Rect,
-    quick: Rect,
+    battery: Rect, // zero width when hidden
     clock: Rect,
     hot: Rect, // where the mouse counts as "on the dock"
 }
@@ -122,7 +123,9 @@ fn bounce_height(b: f32, s: f32) -> f32 {
 
 pub struct Dock {
     hwnd: HWND,
+    monitor: HMONITOR, // the screen this dock sits on (one dock per screen)
     cfg: Config,
+    saved: bool, // dock.toml changed here; the other docks need to reload it
     missing: Vec<String>, // pinned entries not found on this PC; kept in dock.toml
     items: Vec<Item>,
     failed: HashSet<String>,
@@ -136,12 +139,16 @@ pub struct Dock {
     inside: bool,
     tracking: bool,
     hide: Spring, // 0 = shown, 1 = hidden below the screen edge
+    start_scale: Spring, // magnification of the Windows button
     hide_wait: f32,
     press: Option<Press>,
     menu_open: bool,
     fullscreen: bool,
     clock: String,
     clock_w: f32,
+    battery: Option<shell::Battery>,
+    battery_text: String,
+    battery_text_w: f32,
     region: Option<(u8, RECT)>,
     last: Instant,
     idle: bool,
@@ -149,9 +156,11 @@ pub struct Dock {
 }
 
 impl Dock {
-    pub fn new(hwnd: HWND, cfg: Config, backdrop: Option<Backdrop>) -> Self {
+    pub fn new(hwnd: HWND, monitor: HMONITOR, cfg: Config, backdrop: Option<Backdrop>) -> Self {
         let mut d = Dock {
             hwnd,
+            monitor,
+            saved: false,
             missing: Vec::new(),
             items: Vec::new(),
             failed: HashSet::new(),
@@ -165,12 +174,16 @@ impl Dock {
             inside: false,
             tracking: false,
             hide: Spring::at(if cfg.autohide { 1.0 } else { 0.0 }),
+            start_scale: Spring::at(1.0),
             hide_wait: 0.0,
             press: None,
             menu_open: false,
             fullscreen: false,
             clock: String::new(),
             clock_w: 56.0,
+            battery: None,
+            battery_text: String::new(),
+            battery_text_w: 32.0,
             region: None,
             last: Instant::now(),
             idle: true,
@@ -193,13 +206,68 @@ impl Dock {
         self.dirty = true;
     }
 
-    /// Covers the bottom of the main screen, tall enough for magnified icons and name labels.
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// True once after this dock wrote dock.toml (pin, unpin, reorder, auto-hide).
+    pub fn take_saved(&mut self) -> bool {
+        std::mem::take(&mut self.saved)
+    }
+
+    /// Picks up dock.toml after another dock changed it: pinned apps, their order, auto-hide.
+    /// Keeps icons that are already loaded, so this is cheap.
+    pub fn reload(&mut self, cfg: Config) {
+        let mut old = std::mem::take(&mut self.items);
+        self.missing.clear();
+        for p in cfg.apps.clone() {
+            if let Some(i) = old.iter().position(|it| it.path == p) {
+                let mut it = old.remove(i);
+                it.pinned = true;
+                self.items.push(it);
+            } else {
+                match shell::describe(&shell::expand(&p)) {
+                    Some(info) => self.items.push(Item::new(p, info, true)),
+                    None => self.missing.push(p),
+                }
+            }
+        }
+        // Apps that were unpinned stay while they have windows; refresh() sorts out the rest.
+        for mut it in old {
+            it.pinned = false;
+            if !it.windows.is_empty() {
+                self.items.push(it);
+            }
+        }
+        if cfg.autohide != self.cfg.autohide {
+            self.hide_wait = 0.5;
+        }
+        self.cfg = cfg;
+        self.press = None;
+        self.refresh();
+    }
+
+    /// Closes this dock's windows (screens changed, or quitting).
+    pub fn destroy(self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+            if let Some(b) = &self.backdrop {
+                let _ = DestroyWindow(b.hwnd);
+            }
+        }
+    }
+
+    /// Covers the bottom of this dock's screen, tall enough for magnified icons and name labels.
     pub fn place(&mut self) {
         unsafe {
-            self.dpi = GetDpiForWindow(self.hwnd) as f32;
+            // The monitor's own scale: the window may still sit on another screen while it's being moved.
+            let (mut dx, mut dy) = (0u32, 0u32);
+            self.dpi = if GetDpiForMonitor(self.monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() { dx as f32 } else { GetDpiForWindow(self.hwnd) as f32 };
             let sc = self.dpi / 96.0;
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY), &mut mi);
+            if !GetMonitorInfoW(self.monitor, &mut mi).as_bool() {
+                return; // the screen went away; the display-change handler rebuilds the docks
+            }
             let m = mi.rcMonitor;
             let (s, _, p) = self.metrics();
             let h_dip = GAP_B + 2.0 * p + s * self.cfg.magnification.max(1.5) + 48.0;
@@ -215,7 +283,7 @@ impl Dock {
                     g.dpi = self.dpi;
                     let _ = g.resize(w as u32, h as u32);
                 }
-                None => self.gfx = Gfx::new(self.hwnd, w as u32, h as u32, self.dpi, s).ok(),
+                None => self.gfx = Gfx::new(self.hwnd, w as u32, h as u32, self.dpi).ok(),
             }
         }
         self.region = None;
@@ -250,7 +318,7 @@ impl Dock {
             }
         }
         self.items.retain(|it| it.pinned || !it.windows.is_empty());
-        self.fullscreen = running::foreground_fullscreen();
+        self.fullscreen = running::foreground_fullscreen(self.monitor);
         if let Some(p) = &self.press {
             if p.index >= self.items.len() {
                 self.press = None;
@@ -266,6 +334,36 @@ impl Dock {
             self.clock = s;
             self.dirty = true;
         }
+        self.tick_battery();
+    }
+
+    /// Re-reads the battery (called every second with the clock; the call is cheap).
+    pub fn tick_battery(&mut self) {
+        let b = if self.cfg.show_battery { shell::battery() } else { None };
+        if b == self.battery {
+            return;
+        }
+        let text = b.map(|b| format!("{}%", b.percent)).unwrap_or_default();
+        if text != self.battery_text {
+            self.battery_text_w = self.gfx.as_ref().map(|g| g.text_width(&text, Font::Label)).unwrap_or(32.0);
+            self.battery_text = text;
+        }
+        self.battery = b;
+        self.dirty = true;
+    }
+
+    /// Battery body size (without the terminal nub).
+    fn battery_body(&self) -> (f32, f32) {
+        let s = self.metrics().0;
+        ((s * 0.42).round(), (s * 0.23).round())
+    }
+
+    /// Width of the battery button: icon + percentage, or 0 when there's no battery to show.
+    fn battery_w(&self) -> f32 {
+        if self.battery.is_none() {
+            return 0.0;
+        }
+        self.battery_body().0 + 2.0 + 5.0 + self.battery_text_w + 12.0
     }
 
     fn metrics(&self) -> (f32, f32, f32) {
@@ -273,35 +371,47 @@ impl Dock {
         (s, s * 0.18, s * 0.22) // icon, gap between icons, panel padding
     }
 
-    fn tray_w(&self) -> f32 {
-        let (s, g, _) = self.metrics();
-        2.0 * g + 1.0 + 2.0 * s * 0.75 + if self.cfg.show_clock { self.clock_w + 8.0 } else { 0.0 }
+    /// Width of the battery + clock area, the gap between them included.
+    fn tray_content_w(&self) -> f32 {
+        let bw = self.battery_w();
+        let cw = if self.cfg.show_clock { self.clock_w + 4.0 } else { 0.0 };
+        bw + cw + if bw > 0.0 && cw > 0.0 { 4.0 } else { 0.0 }
     }
 
-    /// Left edge of the first icon when nothing is magnified.
+    /// Divider plus the battery and clock; 0 when there's nothing to show there.
+    fn tray_w(&self) -> f32 {
+        let content = self.tray_content_w();
+        if content == 0.0 {
+            return 0.0;
+        }
+        2.0 * self.metrics().1 + 1.0 + content
+    }
+
+    /// Left edge of the row (the Windows button, then the apps) when nothing is magnified.
     fn base_start(&self) -> f32 {
         let (s, g, p) = self.metrics();
-        let n = self.items.len() as f32;
-        let icons = if n > 0.0 { n * (s + g) - g } else { 0.0 };
-        (self.win.0 - (2.0 * p + icons + self.tray_w())) / 2.0 + p
+        let slots = (self.items.len() + 1) as f32; // + the Windows button
+        let row = slots * (s + g) - g;
+        (self.win.0 - (2.0 * p + row + self.tray_w())) / 2.0 + p
     }
 
     fn layout(&self) -> Layout {
         let (s, g, p) = self.metrics();
-        let n = self.items.len();
+        // Slot 0 is the Windows button, slot i + 1 is app i; they all magnify the same way.
+        let n = self.items.len() + 1;
         let b0 = self.base_start();
-        let widths: Vec<f32> = self.items.iter().map(|it| s * it.scale.x).collect();
+        let widths: Vec<f32> = std::iter::once(s * self.start_scale.x).chain(self.items.iter().map(|it| s * it.scale.x)).collect();
         let mut lefts = Vec::with_capacity(n);
         let mut acc = 0.0;
         for w in &widths {
             lefts.push(acc);
             acc += w + g;
         }
-        let icons_w = if n > 0 { acc - g } else { 0.0 };
+        let icons_w = acc - g;
         // Map an unmagnified x to the magnified row, then shift the row so the point under the
         // mouse stays under the mouse. Icons grow around the pointer like the macOS dock.
         let map = |x: f32| {
-            if n == 0 || x <= b0 {
+            if x <= b0 {
                 return x - b0;
             }
             let k = (((x - b0) / (s + g)) as usize).min(n - 1);
@@ -317,20 +427,22 @@ impl Dock {
             .iter()
             .enumerate()
             .map(|(i, it)| {
-                let (x, w) = (r0 + lefts[i], widths[i]);
+                let (x, w) = (r0 + lefts[i + 1], widths[i + 1]);
                 let bottom = pb - p - bounce_height(it.bounce, s);
                 rect(x, bottom - w, x + w, bottom)
             })
             .collect();
+        let start = rect(r0, pb - p - widths[0], r0 + widths[0], pb - p);
         let divider = r0 + icons_w + g;
-        let btn = s * 0.75;
-        let bell = rect(divider + 1.0 + g, pt + p, divider + 1.0 + g + btn, pb - p);
-        let quick = rect(bell.right, bell.top, bell.right + btn, bell.bottom);
+        let (tt, tb) = (pt + p, pb - p);
+        let bw = self.battery_w();
+        let battery = rect(divider + 1.0 + g, tt, divider + 1.0 + g + bw, tb);
         let cw = if self.cfg.show_clock { self.clock_w + 4.0 } else { 0.0 };
-        let clock = rect(quick.right + 4.0, bell.top, quick.right + 4.0 + cw, bell.bottom);
+        let cx = battery.right + if bw > 0.0 && cw > 0.0 { 4.0 } else { 0.0 };
+        let clock = rect(cx, tt, cx + cw, tb);
         let panel = rect(r0 - p, pt, r0 + icons_w + self.tray_w() + p, pb);
-        let top = icons.iter().map(|r| r.top).fold(pt, f32::min);
-        Layout { hot: rect(panel.left, top - 2.0, panel.right, self.win.1), panel, icons, divider, bell, quick, clock }
+        let top = icons.iter().map(|r| r.top).fold(start.top.min(pt), f32::min);
+        Layout { hot: rect(panel.left, top - 2.0, panel.right, self.win.1), panel, start, icons, divider, battery, clock }
     }
 
     fn hit(&self, x: f32, y: f32) -> Hit {
@@ -339,15 +451,16 @@ impl Dock {
             return Hit::None;
         }
         let g = self.metrics().1;
+        if x < l.start.right + g / 2.0 && y >= l.start.top {
+            return Hit::Start;
+        }
         for (i, r) in l.icons.iter().enumerate() {
             if x >= r.left - g / 2.0 && x < r.right + g / 2.0 && y >= r.top {
                 return Hit::Item(i);
             }
         }
-        if contains(&l.bell, x, y) {
-            Hit::Bell
-        } else if contains(&l.quick, x, y) {
-            Hit::Quick
+        if self.battery.is_some() && contains(&l.battery, x, y) {
+            Hit::Battery
         } else if self.cfg.show_clock && contains(&l.clock, x, y) {
             Hit::Clock
         } else {
@@ -421,8 +534,9 @@ impl Dock {
             return (hit == Hit::Item(p.index)).then(|| self.click(p.index)).flatten();
         }
         match hit {
-            Hit::Bell | Hit::Clock => Some(Action::WinKey(VK_N)),
-            Hit::Quick => Some(Action::WinKey(VK_A)),
+            Hit::Start => Some(Action::StartMenu),
+            Hit::Clock => Some(Action::WinKey(VK_N)),   // notifications and calendar
+            Hit::Battery => Some(Action::WinKey(VK_A)), // Quick Settings, like the taskbar's battery icon
             _ => None,
         }
     }
@@ -490,6 +604,7 @@ impl Dock {
                 self.cfg.autohide = !self.cfg.autohide;
                 self.hide_wait = 0.5;
                 self.cfg.save();
+                self.saved = true;
                 None
             }
             (6, _) => Some(Action::Quit),
@@ -500,6 +615,7 @@ impl Dock {
     fn save(&mut self) {
         self.cfg.apps = self.items.iter().filter(|it| it.pinned).map(|it| it.path.clone()).chain(self.missing.iter().cloned()).collect();
         self.cfg.save();
+        self.saved = true;
     }
 
     /// One animation step. Returns true while something is still moving (keep calling every frame).
@@ -513,14 +629,19 @@ impl Dock {
         let m = self.cfg.magnification;
         let sigma2 = 2.0 * (s * 1.15).powi(2);
         let magnify = self.inside && self.hide.x < 0.3 && !self.fullscreen && !self.menu_open;
-        let mut moving = false;
-        for (i, it) in self.items.iter_mut().enumerate() {
-            let target = if magnify {
-                let d = self.focus_x - (b0 + i as f32 * (s + g) + s / 2.0);
+        // Slot 0 is the Windows button, slot i + 1 is app i.
+        let grow = |slot: usize| {
+            if magnify {
+                let d = self.focus_x - (b0 + slot as f32 * (s + g) + s / 2.0);
                 1.0 + (m - 1.0) * (-d * d / sigma2).exp() // Gaussian falloff around the pointer
             } else {
                 1.0
-            };
+            }
+        };
+        let start_target = grow(0);
+        let targets: Vec<f32> = (0..self.items.len()).map(|i| grow(i + 1)).collect();
+        let mut moving = self.start_scale.step(start_target, dt);
+        for (it, &target) in self.items.iter_mut().zip(&targets) {
             moving |= it.scale.step(target, dt);
             if it.bounce > 0.0 {
                 it.bounce = (it.bounce - dt).max(0.0);
@@ -544,12 +665,13 @@ impl Dock {
         self.update_region(moving);
         if moving || self.dirty {
             self.dirty = false;
-            self.update_backdrop();
             if self.render().is_err() {
                 // GPU reset or driver update: rebuild the device next frame.
                 self.gfx = None;
                 self.place();
             }
+            // Move the blur right after the frame is presented, so both change on the same screen refresh.
+            self.update_backdrop();
         }
         self.idle = !moving;
         moving
@@ -591,6 +713,12 @@ impl Dock {
         }
     }
 
+    /// The blur is a separate window, which can't slide in perfect step with the dock: it only shows while the
+    /// dock sits still on screen. While sliding, the panel is drawn darker instead.
+    fn blur_on(&self) -> bool {
+        self.backdrop.is_some() && !self.fullscreen && self.hide.x < 0.01
+    }
+
     fn update_backdrop(&mut self) {
         if self.backdrop.is_none() {
             return;
@@ -605,7 +733,7 @@ impl Dock {
             right: self.origin.0 + px(l.panel.right),
             bottom: self.origin.1 + px(l.panel.bottom),
         };
-        let visible = !self.fullscreen && self.hide.x < 0.98;
+        let visible = self.blur_on();
         if let Some(b) = &mut self.backdrop {
             b.set(r, px(p + s * 0.08), visible);
         }
@@ -619,7 +747,9 @@ impl Dock {
             _ => Hit::None,
         };
         let dragging = self.press.as_ref().filter(|p| p.dragging).map(|p| p.index);
-        let blur = self.backdrop.is_some();
+        let blur = self.blur_on();
+        let (body_w, body_h) = self.battery_body();
+        let tray = self.tray_w() > 0.0;
         let Some(g) = self.gfx.as_mut() else { return Ok(()) };
         for it in &self.items {
             g.ensure_icon(&it.key, &it.icon)?;
@@ -631,6 +761,8 @@ impl Dock {
         let edge = rect(l.panel.left + 0.5, l.panel.top + 0.5, l.panel.right - 0.5, l.panel.bottom - 0.5);
         g.stroke_round(edge, radius, rgba(1.0, 1.0, 1.0, 0.18), 1.0);
 
+        draw_start_logo(g, l.start);
+
         for (i, (it, r)) in self.items.iter().zip(&l.icons).enumerate() {
             g.icon(&it.key, *r, if dragging == Some(i) { 0.6 } else { 1.0 });
             if !it.windows.is_empty() {
@@ -638,13 +770,16 @@ impl Dock {
             }
         }
 
-        g.line(l.divider, l.panel.top + p, l.divider, l.panel.bottom - p, rgba(1.0, 1.0, 1.0, 0.22), 1.0);
+        if tray {
+            g.line(l.divider, l.panel.top + p, l.divider, l.panel.bottom - p, rgba(1.0, 1.0, 1.0, 0.22), 1.0);
+        }
         let hl = rgba(1.0, 1.0, 1.0, 0.12);
-        for (h, r, glyph) in [(Hit::Bell, l.bell, "\u{EA8F}"), (Hit::Quick, l.quick, "\u{E701}")] {
-            if hover == h {
+        if let Some(b) = self.battery {
+            let r = l.battery;
+            if hover == Hit::Battery {
                 g.fill_round(r, 8.0, hl);
             }
-            g.text(glyph, r, Font::Glyph, WHITE);
+            draw_battery(g, r, b, &self.battery_text, self.battery_text_w, body_w, body_h);
         }
         if self.cfg.show_clock {
             if hover == Hit::Clock {
@@ -653,10 +788,19 @@ impl Dock {
             g.text(&self.clock, l.clock, Font::Label, WHITE);
         }
 
-        // App name above the hovered icon.
-        if let (Hit::Item(i), None) = (hover, dragging) {
-            let r = l.icons[i];
-            let name = &self.items[i].name;
+        // App name above the hovered icon; battery details above the battery.
+        let tip = match (hover, dragging) {
+            (Hit::Start, None) => Some(("Start".to_string(), l.start)),
+            (Hit::Item(i), None) => Some((self.items[i].name.clone(), l.icons[i])),
+            (Hit::Battery, None) => self.battery.map(|b| {
+                let state = if b.charging && b.percent >= 100 { "Fully charged" } else if b.charging { "Charging" } else { "On battery" };
+                let saver = if b.saver { " · Energy saver on" } else { "" };
+                (format!("Battery {}% · {state}{saver}", b.percent), l.battery)
+            }),
+            _ => None,
+        };
+        if let Some((name, r)) = tip {
+            let name = &name;
             let w = g.text_width(name, Font::Label) + 20.0;
             let cx = ((r.left + r.right) / 2.0).clamp(w / 2.0 + 4.0, self.win.0 - w / 2.0 - 4.0);
             let label = rect(cx - w / 2.0, r.top - 34.0, cx + w / 2.0, r.top - 8.0);
@@ -665,6 +809,71 @@ impl Dock {
         }
         g.end()
     }
+}
+
+/// Windows logo: four blue tiles, lighter at the top, centred in the Start button.
+fn draw_start_logo(g: &Gfx, r: Rect) {
+    let size = ((r.right - r.left) * 0.8).round(); // about as much of the square as an app icon's artwork
+    let gap = (size * 0.06).max(1.5);
+    let tile = (size - gap) / 2.0;
+    let x0 = ((r.left + r.right) / 2.0 - size / 2.0).round();
+    let y0 = ((r.top + r.bottom) / 2.0 - size / 2.0).round();
+    let top = rgba(0.33, 0.72, 1.0, 1.0);
+    let bottom = rgba(0.0, 0.5, 0.93, 1.0);
+    for (col, row) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        let x = x0 + col * (tile + gap);
+        let y = y0 + row * (tile + gap);
+        g.fill_round(rect(x, y, x + tile, y + tile), 2.5, if row == 0.0 { top } else { bottom });
+    }
+}
+
+/// Battery like the Windows taskbar's: outlined body with a terminal nub, filled to the charge level,
+/// a bolt while plugged in, then the percentage. Green while charging, amber at 20% or below
+/// (or with energy saver on), red at 10% or below.
+fn draw_battery(g: &Gfx, r: Rect, b: shell::Battery, text: &str, text_w: f32, bw: f32, bh: f32) {
+    let nub = 2.0;
+    let content = bw + nub + 5.0 + text_w;
+    let x0 = (r.left + (r.right - r.left - content) / 2.0).round();
+    let cy = ((r.top + r.bottom) / 2.0).round();
+    let body = rect(x0 + 0.5, cy - bh / 2.0 + 0.5, x0 + bw - 0.5, cy + bh / 2.0 - 0.5);
+    let outline = rgba(1.0, 1.0, 1.0, 0.9);
+    g.stroke_round(body, 2.5, outline, 1.2);
+    g.fill_round(rect(x0 + bw + 0.5, cy - bh * 0.2, x0 + bw + nub, cy + bh * 0.2), 1.0, outline);
+
+    let fill = if b.charging {
+        rgba(0.35, 0.86, 0.45, 1.0)
+    } else if b.percent <= 10 {
+        rgba(1.0, 0.33, 0.3, 1.0)
+    } else if b.percent <= 20 || b.saver {
+        rgba(1.0, 0.76, 0.2, 1.0)
+    } else {
+        WHITE
+    };
+    let inner = rect(body.left + 2.0, body.top + 2.0, body.right - 2.0, body.bottom - 2.0);
+    let level = (b.percent as f32 / 100.0).clamp(0.0, 1.0);
+    if level > 0.0 {
+        let w = ((inner.right - inner.left) * level).max(1.5);
+        g.fill_round(rect(inner.left, inner.top, inner.left + w, inner.bottom), 1.0, fill);
+    }
+
+    if b.charging {
+        // Lightning bolt over the middle of the body, outlined so it reads on any fill level.
+        let (cx, h) = ((body.left + body.right) / 2.0, bh + 3.0);
+        let (t, bt) = (cy - h / 2.0, cy + h / 2.0);
+        let u = h / 10.0;
+        let bolt = [
+            (cx + 1.2 * u, t),
+            (cx - 2.6 * u, cy + 0.8 * u),
+            (cx - 0.2 * u, cy + 0.8 * u),
+            (cx - 1.2 * u, bt),
+            (cx + 2.6 * u, cy - 0.8 * u),
+            (cx + 0.2 * u, cy - 0.8 * u),
+        ];
+        g.polygon(&bolt, WHITE, Some((rgba(0.08, 0.08, 0.1, 0.9), 1.6)));
+    }
+
+    let tx = x0 + bw + nub + 5.0;
+    g.text(text, rect(tx, r.top, tx + text_w, r.bottom), Font::Label, WHITE);
 }
 
 /// Launch path and icon for a running app that isn't pinned: its Start menu entry if it has one, else its exe.

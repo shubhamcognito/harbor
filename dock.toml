@@ -4,6 +4,7 @@ magnification = 1.8        # how big icons grow under the mouse; 1.0 turns it of
 autohide = true             # slide the dock away until the mouse reaches the bottom edge
 blur = true                 # blurred see-through background
 show_clock = true
+show_battery = true         # battery icon and percentage (hidden on PCs without a battery)
 start_with_windows = false   # true adds the dock to your startup apps; false removes it
 
 # Pinned apps, left to right. Single quotes keep backslashes as they are.
@@ -11,6 +12,4 @@ start_with_windows = false   # true adds the dock to your startup apps; false re
 # run Get-StartApps in PowerShell to list the IDs). Apps that aren't installed are skipped.
 apps = [
   'C:\Windows\explorer.exe',
-  'shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App',
-  'shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel',
 ]

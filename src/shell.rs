@@ -82,6 +82,15 @@ pub fn win_key(vk: VIRTUAL_KEY) {
     unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
 }
 
+/// Opens (or closes) the Start menu, like pressing the Windows key on its own.
+pub fn start_menu() {
+    let key = |up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_LWIN, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },
+    };
+    unsafe { SendInput(&[key(false), key(true)], std::mem::size_of::<INPUT>() as i32) };
+}
+
 pub fn clock_text() -> String {
     let mut buf = [0u16; 64];
     let n = unsafe { GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, None, PCWSTR::null(), Some(&mut buf)) };
@@ -89,6 +98,25 @@ pub fn clock_text() -> String {
         return String::new();
     }
     String::from_utf16_lossy(&buf[..n as usize - 1])
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Battery {
+    pub percent: u8,
+    pub charging: bool, // plugged in (Windows shows the charging bolt whenever on AC)
+    pub saver: bool,    // energy saver is on
+}
+
+/// Battery state, or None on a PC without a battery (or when Windows can't tell).
+pub fn battery() -> Option<Battery> {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut st = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut st).ok()? };
+    // 128 = no system battery, 255 = unknown status; 255 percent = unknown.
+    if st.BatteryFlag & 128 != 0 || st.BatteryFlag == 255 || st.BatteryLifePercent > 100 {
+        return None;
+    }
+    Some(Battery { percent: st.BatteryLifePercent, charging: st.ACLineStatus == 1, saver: st.SystemStatusFlag == 1 })
 }
 
 /// Adds or removes the dock from HKCU\...\Run (your own startup apps, no admin needed).

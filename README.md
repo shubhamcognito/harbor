@@ -2,12 +2,12 @@
 # Rust Dock
 
 A macOS-style dock for Windows that replaces the taskbar: sharp icons, magnification, running-app dots, a
-notification button, a quick settings button and a clock. Written in Rust, drawn on the GPU.
+Start button, a battery indicator and a clock. Written in Rust, drawn on the GPU.
 
 ## Just run it
 
 1. Put `rust-dock.exe` and `dock.toml` in the same folder.
-2. Double-click `rust-dock.exe`. The taskbar hides and the dock appears at the bottom of your main screen.
+2. Double-click `rust-dock.exe`. The taskbar hides and a dock appears at the bottom of every screen.
 3. Quit with **Ctrl+Alt+Q** or right-click the dock > **Quit dock**. The taskbar comes back as it was.
 
 Only one dock runs at a time. If the dock is force-closed (Task Manager) and the taskbar stays hidden,
@@ -20,10 +20,13 @@ start the dock again and quit it normally, or restart Windows Explorer.
 - **Right-click an app**: open new window, keep in dock or remove from dock, close windows.
 - **Right-click anywhere on the dock**: turn auto-hide on or off, quit the dock.
 - **Drag a pinned icon sideways** to reorder. The order is saved to `dock.toml`.
-- **Bell icon or clock**: notifications and calendar (same as Win+N).
-- **Wi-Fi icon**: quick settings for Wi-Fi, sound, brightness and battery (same as Win+A).
+- **Windows button** (left end of the dock): opens Start, like the Windows key.
+- **Clock**: notifications and calendar (same as Win+N).
+- **Battery**: quick settings for Wi-Fi, sound, brightness and battery (same as Win+A).
 - Running apps that aren't pinned appear after your pinned apps; a dot under an icon means it has open windows.
-- The dock hides itself while a fullscreen video or game is in front.
+- The dock hides itself while a fullscreen video or game is in front (only on that screen).
+- Every screen gets its own dock with the same apps; pinning, reordering and auto-hide apply to all of them.
+  Plugging in or removing a screen adds or removes its dock.
 
 ## Settings (`dock.toml`)
 
@@ -37,6 +40,7 @@ it creates one with defaults. Changes apply the next time the dock starts.
 | `autohide` | false | Slide the dock away until the mouse touches the bottom edge |
 | `blur` | true | Blurred see-through background behind the dock |
 | `show_clock` | true | Show the clock |
+| `show_battery` | true | Show the battery icon and percentage (hidden automatically on PCs without a battery) |
 | `start_with_windows` | false | true adds the dock to your startup apps (your user only); false removes it |
 | `apps` | Explorer, Edge, Terminal, Settings | Pinned apps, left to right |
 

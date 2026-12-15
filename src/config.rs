@@ -7,6 +7,7 @@ pub struct Config {
     pub autohide: bool,
     pub blur: bool,
     pub show_clock: bool,
+    pub show_battery: bool,
     pub start_with_windows: bool,
     pub apps: Vec<String>,
     path: PathBuf,
@@ -30,6 +31,7 @@ impl Config {
             autohide: false,
             blur: true,
             show_clock: true,
+            show_battery: true,
             start_with_windows: false,
             apps: Vec::new(),
             path: found.clone().unwrap_or_else(|| candidates[0].clone()),
@@ -63,6 +65,7 @@ impl Config {
                 "autohide" => self.autohide = on,
                 "blur" => self.blur = on,
                 "show_clock" => self.show_clock = on,
+                "show_battery" => self.show_battery = on,
                 "start_with_windows" => self.start_with_windows = on,
                 "apps" => {
                     self.apps.extend(strings);
@@ -83,12 +86,13 @@ impl Config {
              autohide = {}             # slide the dock away until the mouse reaches the bottom edge\n\
              blur = {}                 # blurred see-through background\n\
              show_clock = {}\n\
+             show_battery = {}         # battery icon and percentage (hidden on PCs without a battery)\n\
              start_with_windows = {}   # true adds the dock to your startup apps; false removes it\n\n\
              # Pinned apps, left to right. Single quotes keep backslashes as they are.\n\
              # Works with .exe, .lnk, %ENV% variables and Store apps (shell:AppsFolder\\<AppID>;\n\
              # run Get-StartApps in PowerShell to list the IDs). Apps that aren't installed are skipped.\n\
              apps = [\n{}]\n",
-            self.icon_size, self.magnification, self.autohide, self.blur, self.show_clock, self.start_with_windows, apps
+            self.icon_size, self.magnification, self.autohide, self.blur, self.show_clock, self.show_battery, self.start_with_windows, apps
         );
         let _ = std::fs::write(&self.path, text);
     }
