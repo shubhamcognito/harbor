@@ -328,7 +328,40 @@ extern "system" fn on_console_ctrl(_: u32) -> BOOL {
     FALSE // let the default handler end the process
 }
 
+/// Asks a running Harbor to quit, the way Ctrl+Alt+Q does (so it brings the taskbar back), and waits
+/// up to 5 seconds for it to exit. Used by the uninstaller and by setup before replacing the exe.
+fn quit_running() {
+    use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    unsafe {
+        let Ok(host) = FindWindowW(HOST_CLASS, PCWSTR::null()) else { return };
+        let mut pid = 0;
+        GetWindowThreadProcessId(host, Some(&mut pid));
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok();
+        let _ = PostMessageW(Some(host), WM_HOTKEY, WPARAM(HOTKEY_QUIT as usize), LPARAM(0));
+        if let Some(p) = process {
+            WaitForSingleObject(p, 5000);
+            let _ = CloseHandle(p);
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    // Command-line use, for the installer: `--quit`, and `--autostart on|off` (start at sign-in).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--quit") => {
+            quit_running();
+            return Ok(());
+        }
+        Some("--autostart") => {
+            let mut cfg = config::Config::load();
+            cfg.start_with_windows = args.get(1).is_some_and(|v| v == "on");
+            cfg.save();
+            shell::set_autostart(cfg.start_with_windows);
+            return Ok(());
+        }
+        _ => {}
+    }
     // Put the taskbar back no matter how we exit.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

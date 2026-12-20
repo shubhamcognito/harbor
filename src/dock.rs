@@ -56,11 +56,12 @@ struct Item {
     icon: Icon,
     pinned: bool,
     windows: Vec<HWND>, // front-most first
+    order: Vec<HWND>,   // the same windows in the order they opened: one pill each, in this order
     bounce: f32,
 }
 impl Item {
     fn new(path: String, info: Info, pinned: bool) -> Self {
-        Item { key: path.to_lowercase(), path, name: info.name, ids: info.ids, icon: info.icon, pinned, windows: Vec::new(), bounce: 0.0 }
+        Item { key: path.to_lowercase(), path, name: info.name, ids: info.ids, icon: info.icon, pinned, windows: Vec::new(), order: Vec::new(), bounce: 0.0 }
     }
 }
 
@@ -94,6 +95,14 @@ pub struct MenuInfo {
     pub pinned: bool,
     pub windows: usize,
     pub autohide: bool,
+}
+
+/// Clicks stepping through one app's windows: which windows have been in front so far, and the one the
+/// last click brought forward. If something else comes to the front in between, the next click starts over.
+struct Cycle {
+    key: String,
+    seen: Vec<HWND>,
+    last: HWND,
 }
 
 struct Press {
@@ -147,7 +156,9 @@ pub struct Dock {
     hide_wait: f32,
     press: Option<Press>,
     menu_open: bool,
+    cycle: Option<Cycle>, // clicking an app that's in front steps through its windows
     fullscreen: bool,
+    accent: (f32, f32, f32), // Windows accent color, for the active window's pill
     clock: String,
     clock_w: f32,
     battery: Option<shell::Battery>,
@@ -183,7 +194,9 @@ impl Dock {
             hide_wait: 0.0,
             press: None,
             menu_open: false,
+            cycle: None,
             fullscreen: false,
+            accent: shell::accent_color(),
             clock: String::new(),
             clock_w: 56.0,
             battery: None,
@@ -303,7 +316,7 @@ impl Dock {
             it.windows.clear();
         }
         for w in wins {
-            if let Some(it) = self.items.iter_mut().find(|it| w.ids.iter().any(|id| it.ids.contains(id))) {
+            if let Some(it) = self.items.iter_mut().find(|it| owns(it, &w)) {
                 it.windows.push(w.hwnd);
                 continue;
             }
@@ -323,8 +336,19 @@ impl Dock {
                 }
             }
         }
+        for it in &mut self.items {
+            // Keep each window's pill in place: drop closed windows, add new ones at the end.
+            let Item { windows, order, .. } = it;
+            order.retain(|h| windows.contains(h));
+            for &h in windows.iter().rev() {
+                if !order.contains(&h) {
+                    order.push(h);
+                }
+            }
+        }
         self.items.retain(|it| it.pinned || !it.windows.is_empty());
         self.fullscreen = running::foreground_fullscreen(self.monitor);
+        self.accent = shell::accent_color();
         if let Some(p) = &self.press {
             if p.index >= self.items.len() {
                 self.press = None;
@@ -379,7 +403,7 @@ impl Dock {
 
     fn metrics(&self) -> (f32, f32, f32) {
         let s = self.cfg.icon_size;
-        (s, s * 0.18, s * 0.22) // icon, gap between icons, panel padding
+        (s, s * 0.25, s * 0.25) // icon, gap between icons, panel padding (room for the window pills below)
     }
 
     /// Width of the ^ button (hidden tray icons).
@@ -586,18 +610,37 @@ impl Dock {
         }
     }
 
-    /// Not running (or Shift held): launch and bounce. Front-most: minimize. Otherwise: bring it forward.
+    /// Not running (or Shift held): launch and bounce. Not in front: bring it forward. In front: step to
+    /// its next window, and once every window has been in front, minimize them all.
     fn click(&mut self, i: usize) -> Option<Action> {
         let fg = unsafe { GetForegroundWindow() };
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         let it = &mut self.items[i];
         if it.windows.is_empty() || shift {
+            self.cycle = None;
             it.bounce = BOUNCE;
-            Some(Action::Launch(it.path.clone()))
-        } else if it.windows.contains(&fg) {
-            Some(Action::Minimize(it.windows.clone()))
-        } else {
-            Some(Action::Activate(it.windows.clone()))
+            return Some(Action::Launch(it.path.clone()));
+        }
+        if !it.windows.contains(&fg) {
+            self.cycle = None;
+            return Some(Action::Activate(it.windows.clone()));
+        }
+        // Carry on the current round only if it's this app and nothing else took the front since.
+        let mut seen = match self.cycle.take() {
+            Some(c) if c.key == it.key && c.last == fg => c.seen,
+            _ => vec![fg],
+        };
+        // Go left to right along the pills from the window in front, wrapping round, so the
+        // highlighted pill walks along as you click.
+        let start = it.order.iter().position(|&h| h == fg).map_or(0, |p| p + 1);
+        let len = it.order.len();
+        match (0..len).map(|k| it.order[(start + k) % len]).find(|h| !seen.contains(h)) {
+            Some(next) => {
+                seen.push(next);
+                self.cycle = Some(Cycle { key: it.key.clone(), seen, last: next });
+                Some(Action::Activate(vec![next]))
+            }
+            None => Some(Action::Minimize(it.windows.clone())),
         }
     }
 
@@ -746,10 +789,11 @@ impl Dock {
         }
     }
 
-    /// The blur is a separate window, which can't slide in perfect step with the dock: it only shows while the
-    /// dock sits still on screen. While sliding, the panel is drawn darker instead.
+    /// The blur is a separate window that's moved right after each frame is presented, so it also slides in
+    /// and out with the dock (switching it off mid-slide made the panel jump from dark to frosted). It's
+    /// off only once the dock is all the way out of sight, or behind a fullscreen app.
     fn blur_on(&self) -> bool {
-        self.backdrop.is_some() && !self.fullscreen && self.hide.x < 0.01
+        self.backdrop.is_some() && !self.fullscreen && self.hide.x < 0.995
     }
 
     fn update_backdrop(&mut self) {
@@ -783,6 +827,8 @@ impl Dock {
         let blur = self.blur_on();
         let (body_w, body_h) = self.battery_body();
         let tray = self.tray_w() > 0.0;
+        let accent = self.accent;
+        let fg = unsafe { GetForegroundWindow() };
         let Some(g) = self.gfx.as_mut() else { return Ok(()) };
         for it in &self.items {
             g.ensure_icon(&it.key, &it.icon)?;
@@ -796,8 +842,21 @@ impl Dock {
 
         for (i, (it, r)) in self.items.iter().zip(&l.icons).enumerate() {
             g.icon(&it.key, *r, if dragging == Some(i) { 0.6 } else { 1.0 });
-            if !it.windows.is_empty() {
-                g.circle((r.left + r.right) / 2.0, l.panel.bottom - p * 0.42, 2.0, rgba(1.0, 1.0, 1.0, 0.85));
+            // One pill per open window, at most 3, centred under the icon, each window keeping its place.
+            // The window in front gets a wider pill in the accent color; past the third, the last pill stands for it.
+            let n = it.order.len().min(3);
+            if n > 0 {
+                let active = it.order.iter().position(|&h| h == fg).map(|k| k.min(n - 1));
+                let (pill_w, active_w, h, gap) = (6.0, 16.0, 3.0, 3.0);
+                let width = |k: usize| if active == Some(k) { active_w } else { pill_w };
+                let total: f32 = (0..n).map(width).sum::<f32>() + gap * (n - 1) as f32;
+                let cy = l.panel.bottom - p * 0.45;
+                let mut x = (r.left + r.right) / 2.0 - total / 2.0;
+                for k in 0..n {
+                    let c = if active == Some(k) { rgba(accent.0, accent.1, accent.2, 1.0) } else { rgba(1.0, 1.0, 1.0, 0.7) };
+                    g.fill_round(rect(x, cy - h / 2.0, x + width(k), cy + h / 2.0), h / 2.0, c);
+                    x += width(k) + gap;
+                }
             }
         }
 
@@ -922,6 +981,26 @@ fn draw_battery(g: &Gfx, r: Rect, b: shell::Battery, text: &str, text_w: f32, bw
     g.text(text, rect(tx, r.top, tx + text_w, r.bottom), Font::Label, WHITE);
 }
 
+/// Whether a window belongs to a dock item. Browser web apps (Chrome, Edge or Brave "installed" sites
+/// such as YouTube) run from the browser's exe but have their own AppUserModelID (`Chrome._crx_<id>`),
+/// so, like the taskbar, they match only by that id: never the browser's icon by exe path, nor the
+/// other way round.
+fn owns(it: &Item, w: &running::Win) -> bool {
+    let web = |s: &str| s.contains("_crx_");
+    if let Some(a) = &w.aumid {
+        if it.ids.contains(&a.to_lowercase()) {
+            return true;
+        }
+        if web(&a.to_lowercase()) {
+            return false;
+        }
+    }
+    if it.ids.iter().any(|i| web(i)) {
+        return false;
+    }
+    w.ids.iter().any(|id| it.ids.contains(id))
+}
+
 /// Launch path and icon for a running app that isn't pinned: its Start menu entry if it has one, else its exe.
 fn running_info(w: &running::Win) -> Option<(String, Info)> {
     if let Some(a) = &w.aumid {
@@ -956,7 +1035,7 @@ fn draw_panel(g: &Gfx, r: Rect, radius: f32, blur: bool) {
         g.fill_round(r, radius, rgba(0.10, 0.10, 0.12, 0.10));
         g.fill_round_gradient(r, radius, (r.left, r.top), (r.left, r.bottom), &[(0.0, rgba(1.0, 1.0, 1.0, 0.12)), (1.0, rgba(1.0, 1.0, 1.0, 0.04))]);
     } else {
-        // No blur behind (sliding, or blur = false): a denser panel keeps the icons readable.
+        // No blur behind (blur = false, or a fullscreen app in front): a denser panel keeps the icons readable.
         g.fill_round(r, radius, rgba(0.16, 0.16, 0.18, 0.72));
     }
     g.stroke_round(edge, radius, rgba(1.0, 1.0, 1.0, 0.28), 1.0);

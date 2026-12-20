@@ -191,11 +191,6 @@ impl Gfx {
         unsafe { self.dc.DrawLine(Vector2 { X: x0, Y: y0 }, Vector2 { X: x1, Y: y1 }, self.color(c), width, None) };
     }
 
-    pub fn circle(&self, x: f32, y: f32, radius: f32, c: Color) {
-        let e = D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: radius, radiusY: radius };
-        unsafe { self.dc.FillEllipse(&e, self.color(c)) };
-    }
-
     /// Fills a closed polygon, optionally outlined (used for the charging bolt).
     pub fn polygon(&self, pts: &[(f32, f32)], fill: Color, outline: Option<(Color, f32)>) {
         if pts.len() < 3 {

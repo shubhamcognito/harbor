@@ -119,6 +119,21 @@ pub fn battery() -> Option<Battery> {
     Some(Battery { percent: st.BatteryLifePercent, charging: st.ACLineStatus == 1, saver: st.SystemStatusFlag == 1 })
 }
 
+/// The Windows accent color as (r, g, b) in 0..1, the one the taskbar uses for the active app.
+/// Falls back to the default Windows blue if it can't be read.
+pub fn accent_color() -> (f32, f32, f32) {
+    let mut v = 0u32;
+    let mut size = 4u32;
+    let ok = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\DWM"), w!("AccentColor"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as *mut _), Some(&mut size))
+    };
+    if ok.is_err() {
+        return (0.0, 0.47, 0.83);
+    }
+    let c = |shift: u32| ((v >> shift) & 0xff) as f32 / 255.0;
+    (c(0), c(8), c(16)) // stored as 0xAABBGGRR
+}
+
 /// Adds or removes the dock from HKCU\...\Run (your own startup apps, no admin needed).
 pub fn set_autostart(on: bool) {
     let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");

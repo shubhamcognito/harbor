@@ -16,15 +16,17 @@ pub struct Config {
 const DEFAULT_APPS: &[&str] = &[
     r"C:\Windows\explorer.exe",
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-    r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
-    r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
 ];
 
 impl Config {
     pub fn load() -> Self {
+        // A dock.toml next to the exe (or in the current folder) wins, so a copied folder runs on its own.
+        // Otherwise, as when installed, settings live in %APPDATA%\Harbor, which is always writable.
         let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
-        let candidates = [exe_dir.join("dock.toml"), PathBuf::from("dock.toml")];
+        let user = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Harbor").join("dock.toml"));
+        let candidates: Vec<PathBuf> = [Some(exe_dir.join("dock.toml")), Some(PathBuf::from("dock.toml")), user.clone()].into_iter().flatten().collect();
         let found = candidates.iter().find(|p| p.exists()).cloned();
+        let default_path = user.unwrap_or_else(|| candidates[0].clone());
         let mut c = Config {
             icon_size: 48.0,
             magnification: 1.8,
@@ -34,7 +36,7 @@ impl Config {
             show_battery: true,
             start_with_windows: false,
             apps: Vec::new(),
-            path: found.clone().unwrap_or_else(|| candidates[0].clone()),
+            path: found.clone().unwrap_or(default_path),
         };
         match found.and_then(|p| std::fs::read_to_string(p).ok()) {
             Some(src) => c.parse(&src),
@@ -77,6 +79,9 @@ impl Config {
     }
 
     pub fn save(&self) {
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let quote = |s: &String| if s.contains('\'') { format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")) } else { format!("'{s}'") };
         let apps: String = self.apps.iter().map(|a| format!("  {},\n", quote(a))).collect();
         let text = format!(
