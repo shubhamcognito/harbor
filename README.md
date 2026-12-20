@@ -1,7 +1,6 @@
-<<<<<<< HEAD
 # Harbor
 
-A macOS-style dock for Windows that replaces the taskbar: sharp icons, magnification, running-app dots, a
+A macOS-style dock for Windows that replaces the taskbar: sharp icons, magnification, running-app indicators, a
 Start button, a battery indicator and a clock. Written in Rust, drawn on the GPU.
 
 ## Just run it
@@ -13,9 +12,24 @@ Start button, a battery indicator and a clock. Written in Rust, drawn on the GPU
 Only one dock runs at a time. If the dock is force-closed (Task Manager) and the taskbar stays hidden,
 start the dock again and quit it normally, or restart Windows Explorer.
 
+## Install it
+
+Run `HarborSetup-<version>.exe`. It installs for your Windows account only (no admin prompt) into
+`%LOCALAPPDATA%\Programs\Harbor`, adds Harbor to the Start menu, and can start it when you sign in.
+Uninstall it from Settings > Apps; that quits the dock first, so the taskbar comes back. The installer
+isn't signed with a code-signing certificate, so Windows SmartScreen may warn about an unknown
+publisher: choose **More info > Run anyway**.
+
+To build the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) once
+(`winget install JRSoftware.InnoSetup`), then run `.\build-installer.ps1`. It writes
+`dist\HarborSetup-<version>.exe`, taking the version from `Cargo.toml`.
+
+From the command line, `harbor.exe --quit` quits a running dock the way Ctrl+Alt+Q does, and
+`harbor.exe --autostart on` (or `off`) turns starting at sign-in on or off.
+
 ## Using the dock
 
-- **Click an app**: opens it if it isn't running, brings it forward if it is, minimizes it if it's already in front.
+- **Click an app**: opens it if it isn't running, brings it forward if it is. If it's already in front, each click switches to its next window; once every window has had a turn, the next click minimizes them all.
 - **Shift+click**: opens a new window of that app.
 - **Right-click an app**: open new window, keep in dock or remove from dock. A big red **Close window** button sits at the bottom of the menu, right above the pointer.
 - **Right-click anywhere on the dock**: open Task Manager, turn auto-hide on or off, quit the dock.
@@ -24,15 +38,15 @@ start the dock again and quit it normally, or restart Windows Explorer.
 - **^ button** (after the divider): hidden tray icons (OneDrive, Slack, VPN and other background apps), the same panel as the taskbar's ^. It opens above the dock on whichever screen you click; click again, or anywhere else, to close it.
 - **Clock**: notifications and calendar (same as Win+N).
 - **Battery**: quick settings for Wi-Fi, sound, brightness and battery (same as Win+A).
-- Running apps that aren't pinned appear after your pinned apps; a dot under an icon means it has open windows.
+- Running apps that aren't pinned appear after your pinned apps; the pills under an icon show how many windows it has open (one per window, up to three). When one of them is the window in front, its pill is wider and in your Windows accent color.
 - The dock hides itself while a fullscreen video or game is in front (only on that screen).
 - Every screen gets its own dock with the same apps; pinning, reordering and auto-hide apply to all of them.
   Plugging in or removing a screen adds or removes its dock.
 
 ## Settings (`dock.toml`)
 
-The dock looks for `dock.toml` next to the exe first, then in the folder you start it from. If there is none,
-it creates one with defaults. Changes apply the next time the dock starts.
+The dock looks for `dock.toml` next to the exe first, then in the folder you start it from, then in
+`%APPDATA%\Harbor` (where the installed app keeps it). If there is none, it creates one there with defaults. Changes apply the next time the dock starts.
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -86,7 +100,3 @@ cargo run --release
 
 The exe is built at `target\release\harbor.exe`. Copy it next to `dock.toml` to run it without Cargo.
 A debug build (`cargo run`) keeps a console window open, which is handy for seeing errors.
-=======
-# harbor
-Dock for windows made in rust
->>>>>>> df660b62654376f5a7b6c61e3a13d3fb4e69b30f

@@ -1,7 +1,8 @@
 [package]
 name = "harbor"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
+description = "A macOS-style dock for Windows"
 
 [dependencies.windows]
 version = "0.62"
@@ -36,10 +37,19 @@ features = [
   "Win32_UI_Shell",
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
+  "Win32_System_WinRT",
+  "Win32_System_WinRT_Composition",
+  "Foundation",
+  "System",
+  "UI_Composition",
+  "UI_Composition_Desktop",
 ]
 
 [dependencies]
 windows-numerics = "0.3"
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3
