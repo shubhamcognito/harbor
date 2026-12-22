@@ -91,6 +91,23 @@ fn process_exe(h: HWND) -> Option<String> {
     }
 }
 
+/// The unread count an app shows in this window's title. (Windows has no way to read taskbar badges.)
+pub fn unread(h: HWND) -> u32 {
+    let mut buf = [0u16; 512];
+    // For another process's window this reads the title Windows keeps, so a hung app can't block it.
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    unread_in_title(&String::from_utf16_lossy(&buf[..n.max(0) as usize]))
+}
+
+/// Two styles: "(3) Chat" at the start, and Slack's "general - Team - 3 new items - Slack".
+fn unread_in_title(title: &str) -> u32 {
+    let count = |s: &str| s.strip_suffix('+').unwrap_or(s).parse::<u32>().ok();
+    let lead = title.trim_start().strip_prefix('(').and_then(|t| t.split_once(')')).and_then(|(n, _)| count(n));
+    // From the end: the channel name comes first and could say anything.
+    let slack = || title.rsplit(" - ").find_map(|part| part.strip_suffix(" new items").or_else(|| part.strip_suffix(" new item")).and_then(count));
+    lead.or_else(slack).unwrap_or(0)
+}
+
 /// Whether a minimized window was maximized before it was minimized (so it should come back maximized,
 /// as it does from the taskbar, rather than at its normal size, which is what SW_RESTORE gives).
 fn was_maximized(h: HWND) -> bool {
@@ -185,5 +202,27 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, obj
         }
         // Coalesce bursts of events into one refresh 80 ms later.
         let _ = SetTimer(Some(HWND(NOTIFY.get() as *mut _)), REFRESH_TIMER, 80, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unread_in_title;
+
+    #[test]
+    fn counts_in_titles() {
+        for (title, n) in [
+            ("! someone (DM) - Team - 1 new item - Slack", 1),
+            ("* general (Channel) - Team - 12 new items - Slack", 12),
+            ("someone (DM) - Team - Slack", 0),
+            ("(3) WhatsApp", 3),
+            ("(99+) Chat | Microsoft Teams", 99),
+            ("(draft) notes.txt - Notepad", 0),
+            ("report (2).pdf - Reader", 0),
+            ("() x", 0),
+            ("", 0),
+        ] {
+            assert_eq!(unread_in_title(title), n, "{title}");
+        }
     }
 }

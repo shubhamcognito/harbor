@@ -5,6 +5,7 @@ autohide = true             # slide the dock away until the mouse reaches the bo
 blur = true                 # blurred see-through background
 show_clock = true
 show_battery = true         # battery icon and percentage (hidden on PCs without a battery)
+show_badges = true          # unread counts on app icons, for apps that show one in their window title
 start_with_windows = false   # true adds the dock to your startup apps; false removes it
 
 # Pinned apps, left to right. Single quotes keep backslashes as they are.

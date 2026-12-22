@@ -1,5 +1,6 @@
 //! GPU drawing: D3D11 -> DXGI composition swapchain -> Direct2D, shown through DirectComposition.
 //! All coordinates are DIPs, so everything stays sharp at any display scale.
+use std::cell::Cell;
 use std::collections::HashMap;
 use windows::core::{w, Interface, Result, HSTRING};
 use windows::Win32::Foundation::{HMODULE, HWND};
@@ -13,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
 use crate::shell::Icon;
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 pub type Rect = D2D_RECT_F;
 pub type Color = D2D1_COLOR_F;
@@ -32,7 +33,7 @@ pub enum Font {
     Menu,
     /// The menu's title (the app's name): small and semibold, left-aligned.
     MenuTitle,
-    /// The menu's Close button: semibold, centred.
+    /// The menu's Close button and the unread badges: semibold, centred.
     Button,
 }
 
@@ -49,6 +50,7 @@ pub struct Gfx {
     menu_title: IDWriteTextFormat,
     button: IDWriteTextFormat,
     icons: HashMap<String, ID2D1Bitmap1>,
+    scaled: Cell<bool>, // set_transform is scaling
     pub dpi: f32,
 }
 
@@ -96,7 +98,7 @@ impl Gfx {
             let menu_title = text_format(&dwrite, "Segoe UI", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
             let button = text_format(&dwrite, "Segoe UI", 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true)?;
 
-            Ok(Self { swapchain, dc, brush, dcomp, _target: target, _visual: visual, dwrite, label, menu, menu_title, button, icons: HashMap::new(), dpi })
+            Ok(Self { swapchain, dc, brush, dcomp, _target: target, _visual: visual, dwrite, label, menu, menu_title, button, icons: HashMap::new(), scaled: Cell::new(false), dpi })
         }
     }
 
@@ -151,6 +153,12 @@ impl Gfx {
             self.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
             self.dcomp.Commit()
         }
+    }
+
+    /// Scales what's drawn next by `z` and moves its origin to (x, y), in DIPs. (1, 0, 0) turns it off.
+    pub fn set_transform(&self, z: f32, x: f32, y: f32) {
+        unsafe { self.dc.SetTransform(&Matrix3x2 { M11: z, M12: 0.0, M21: 0.0, M22: z, M31: x, M32: y }) };
+        self.scaled.set(z != 1.0);
     }
 
     fn color(&self, c: Color) -> &ID2D1SolidColorBrush {
@@ -233,7 +241,9 @@ impl Gfx {
     /// Draws text in `r`, centred vertically; across, as the font says (centred or left).
     pub fn text(&self, s: &str, r: Rect, f: Font, c: Color) {
         let wide: Vec<u16> = s.encode_utf16().collect();
-        unsafe { self.dc.DrawText(&wide, self.format(f), &r, self.color(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) };
+        // Snapping to whole pixels makes text wobble while it grows and shrinks.
+        let opts = if self.scaled.get() { D2D1_DRAW_TEXT_OPTIONS_NO_SNAP } else { D2D1_DRAW_TEXT_OPTIONS_NONE };
+        unsafe { self.dc.DrawText(&wide, self.format(f), &r, self.color(c), opts, DWRITE_MEASURING_MODE_NATURAL) };
     }
 
     pub fn text_width(&self, s: &str, f: Font) -> f32 {

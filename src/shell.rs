@@ -1,7 +1,7 @@
 //! Shell helpers: app names, ids and 256px icons, launching, Win+key shortcuts, clock text, autostart.
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::SIZE;
-use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
+use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, DATE_SHORTDATE, TIME_NOSECONDS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_Link_TargetParsingPath};
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -91,13 +91,18 @@ pub fn start_menu() {
     unsafe { SendInput(&[key(false), key(true)], std::mem::size_of::<INPUT>() as i32) };
 }
 
+/// The time, and the short date on a second line, both in the user's Windows format like the taskbar's.
 pub fn clock_text() -> String {
-    let mut buf = [0u16; 64];
-    let n = unsafe { GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, None, PCWSTR::null(), Some(&mut buf)) };
-    if n <= 1 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buf[..n as usize - 1])
+    let (mut time, mut date) = ([0u16; 64], [0u16; 64]);
+    let (t, d) = unsafe {
+        (
+            GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, None, PCWSTR::null(), Some(&mut time)),
+            GetDateFormatEx(PCWSTR::null(), DATE_SHORTDATE, None, PCWSTR::null(), Some(&mut date), PCWSTR::null()),
+        )
+    };
+    // The lengths count the closing zero.
+    let text = |buf: &[u16], n: i32| String::from_utf16_lossy(&buf[..(n - 1).max(0) as usize]);
+    format!("{}\n{}", text(&time, t), text(&date, d))
 }
 
 #[derive(Clone, Copy, PartialEq)]

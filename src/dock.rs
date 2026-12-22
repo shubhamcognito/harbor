@@ -14,6 +14,7 @@ use crate::running;
 use crate::shell::{self, Icon, Info};
 
 const GAP_B: f32 = 8.0; // space between the dock and the screen bottom (DIPs)
+const TRAY_GAP: f32 = 6.0; // space between the ^, battery and clock pills (DIPs)
 const BOUNCE: f32 = 1.0; // launch bounce length in seconds (two hops)
 const WHITE: crate::gfx::Color = rgba(1.0, 1.0, 1.0, 0.95);
 
@@ -57,11 +58,19 @@ struct Item {
     pinned: bool,
     windows: Vec<HWND>, // front-most first
     order: Vec<HWND>,   // the same windows in the order they opened: one pill each, in this order
+    unread: u32,        // count on the badge, 0 for none
     bounce: f32,
 }
 impl Item {
     fn new(path: String, info: Info, pinned: bool) -> Self {
-        Item { key: path.to_lowercase(), path, name: info.name, ids: info.ids, icon: info.icon, pinned, windows: Vec::new(), order: Vec::new(), bounce: 0.0 }
+        Item { key: path.to_lowercase(), path, name: info.name, ids: info.ids, icon: info.icon, pinned, windows: Vec::new(), order: Vec::new(), unread: 0, bounce: 0.0 }
+    }
+
+    /// A browser's title is the page in its current tab, whose count isn't the browser's own.
+    /// Installed web apps (`_crx_`, see owns) are apps like any other.
+    fn is_browser(&self) -> bool {
+        const EXES: [&str; 6] = ["chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe"];
+        !self.ids.iter().any(|i| i.contains("_crx_")) && self.ids.iter().any(|i| EXES.iter().any(|e| i.ends_with(&format!("\\{e}"))))
     }
 }
 
@@ -159,7 +168,7 @@ pub struct Dock {
     cycle: Option<Cycle>, // clicking an app that's in front steps through its windows
     fullscreen: bool,
     accent: (f32, f32, f32), // Windows accent color, for the active window's pill
-    clock: String,
+    clock: String, // two lines: time, date
     clock_w: f32,
     battery: Option<shell::Battery>,
     battery_text: String,
@@ -347,6 +356,7 @@ impl Dock {
             }
         }
         self.items.retain(|it| it.pinned || !it.windows.is_empty());
+        self.tick_badges();
         self.fullscreen = running::foreground_fullscreen(self.monitor);
         self.accent = shell::accent_color();
         if let Some(p) = &self.press {
@@ -365,6 +375,7 @@ impl Dock {
             self.dirty = true;
         }
         self.tick_battery();
+        self.tick_badges();
         // The flyout closes on its own (click elsewhere, Esc): stop holding the dock up once it's gone.
         // It takes a moment to appear after the click, so give it a second first.
         if self.overflow_open.is_some_and(|t| t.elapsed().as_secs_f32() > 1.0) && !crate::tray::flyout_visible() {
@@ -387,6 +398,19 @@ impl Dock {
         self.dirty = true;
     }
 
+    /// Re-reads the unread counts from window titles (every second with the clock; the calls are cheap).
+    fn tick_badges(&mut self) {
+        for it in &mut self.items {
+            let on = self.cfg.show_badges && !it.is_browser();
+            // Several windows of one app tend to show the same count, so don't add them up.
+            let n = if on { it.windows.iter().map(|&h| running::unread(h)).max().unwrap_or(0) } else { 0 };
+            if n != it.unread {
+                it.unread = n;
+                self.dirty = true;
+            }
+        }
+    }
+
     /// Battery body size (without the terminal nub).
     fn battery_body(&self) -> (f32, f32) {
         let s = self.metrics().0;
@@ -398,7 +422,7 @@ impl Dock {
         if self.battery.is_none() {
             return 0.0;
         }
-        self.battery_body().0 + 2.0 + 5.0 + self.battery_text_w + 12.0
+        self.battery_body().0 + 2.0 + 5.0 + self.battery_text_w + 16.0
     }
 
     fn metrics(&self) -> (f32, f32, f32) {
@@ -408,14 +432,24 @@ impl Dock {
 
     /// Width of the ^ button (hidden tray icons).
     fn overflow_w(&self) -> f32 {
-        (self.metrics().0 * 0.6).round()
+        (self.metrics().0 * 0.7).round()
+    }
+
+    /// Scale of the clock's text: its two lines need about 40 DIPs, so they shrink with smaller icons.
+    fn clock_scale(&self) -> f32 {
+        (self.metrics().0 / 40.0).min(1.0)
+    }
+
+    /// Unmagnified widths of the ^, battery and clock pills; 0 for a hidden one.
+    fn tray_widths(&self) -> [f32; 3] {
+        let cw = if self.cfg.show_clock { (self.clock_w + 16.0) * self.clock_scale() } else { 0.0 };
+        [self.overflow_w(), self.battery_w(), cw]
     }
 
     /// Width of the ^ + battery + clock area, the gaps between them included.
     fn tray_content_w(&self) -> f32 {
-        let bw = self.battery_w();
-        let cw = if self.cfg.show_clock { self.clock_w + 4.0 } else { 0.0 };
-        self.overflow_w() + if bw > 0.0 { 4.0 + bw } else { 0.0 } + if cw > 0.0 { 4.0 + cw } else { 0.0 }
+        let shown = self.tray_widths().into_iter().filter(|&w| w > 0.0);
+        shown.map(|w| w + TRAY_GAP).sum::<f32>() - TRAY_GAP
     }
 
     /// Divider plus the ^, battery and clock.
@@ -450,15 +484,30 @@ impl Dock {
         let m = self.cfg.magnification;
         let a = self.mag.x.max(0.0) * (m - 1.0).max(0.0);
         let sigma = magnify_sigma(s);
-        let size = |d: f32| s * (1.0 + a * (-d * d / (2.0 * sigma * sigma)).exp());
+        let zoom = |d: f32| 1.0 + a * (-d * d / (2.0 * sigma * sigma)).exp();
+        let size = |d: f32| s * zoom(d);
         // Integral of the growth from the pointer to resting distance d; icons fill s of every s + g.
         let reach = s / (s + g) * a * sigma * (std::f32::consts::PI / 2.0).sqrt();
         let erf_push = |d: f32| reach * erf(d / (sigma * std::f32::consts::SQRT_2));
         let fx = self.focus_x;
         let rest_div = b0 + n as f32 * (s + g);
+        // The tray's pills grow like the icons, but their widths differ, so they're packed side by side
+        // instead. What grew left of the pointer (`tray_left`) pushes everything left, so the pill under
+        // the pointer stays under it; the rest pushes right.
+        let tray_w = self.tray_widths();
+        let mut tray_z = [1.0f32; 3];
+        let mut tray_left = 0.0;
+        let mut x = rest_div + 1.0 + g;
+        for (z, &w) in tray_z.iter_mut().zip(&tray_w).filter(|(_, w)| **w > 0.0) {
+            // A wide pill counts as an icon-sized spot stretched along its width: full size across its middle.
+            let d = ((x + w / 2.0 - fx).abs() - ((w - s) / 2.0).max(0.0)).max(0.0);
+            *z = zoom(d);
+            tray_left += w * (*z - 1.0) * ((fx - x) / w).clamp(0.0, 1.0);
+            x += w + TRAY_GAP;
+        }
         // Only the icons on each side of the pointer push outward: with the pointer past the row's end
-        // (over the tray, say) nothing there grew, so nothing moves.
-        let fix = -erf_push(rest_div - fx).min(0.0) - erf_push(b0 - fx).max(0.0);
+        // no icon there grew, so only the tray's growth moves them.
+        let fix = -erf_push(rest_div - fx).min(0.0) - erf_push(b0 - fx).max(0.0) - tray_left;
         let push = |d: f32| erf_push(d) + fix;
         let slot = |k: usize| {
             let c = b0 + k as f32 * (s + g) + s / 2.0;
@@ -467,10 +516,10 @@ impl Dock {
         };
         let slots: Vec<(f32, f32)> = (0..n).map(slot).collect();
         let r0 = slots[0].0;
-        // The tray isn't magnified; it only moves along with the push at the divider.
+        // The divider and the tray move along with the push there.
         let shift = push(rest_div - fx);
         // Magnified icons also rise a little off the shelf.
-        let lift = |w: f32| if m > 1.0 { ((w / s - 1.0) / (m - 1.0)).clamp(0.0, 1.0) * p * 0.6 } else { 0.0 };
+        let lift = |z: f32| if m > 1.0 { ((z - 1.0) / (m - 1.0)).clamp(0.0, 1.0) * p * 0.6 } else { 0.0 };
         let ph = s + 2.0 * p;
         let pb = self.win.1 - GAP_B + self.hide.x * (ph + GAP_B + 2.0);
         let pt = pb - ph;
@@ -480,27 +529,31 @@ impl Dock {
             .enumerate()
             .map(|(i, it)| {
                 let (x, w) = slots[i + 1];
-                let bottom = pb - p - lift(w) - bounce_height(it.bounce, s);
+                let bottom = pb - p - lift(w / s) - bounce_height(it.bounce, s);
                 rect(x, bottom - w, x + w, bottom)
             })
             .collect();
         let w0 = slots[0].1;
-        let sb = pb - p - lift(w0);
+        let sb = pb - p - lift(w0 / s);
         let start = rect(r0, sb - w0, r0 + w0, sb);
         // Never closer to the last icon than the usual gap.
         let last = slots[n - 1].0 + slots[n - 1].1;
-        let divider = (rest_div + shift.max(0.0)).max(last + g);
-        let (tt, tb) = (pt + p, pb - p);
-        let ow = self.overflow_w();
-        let overflow = rect(divider + 1.0 + g, tt, divider + 1.0 + g + ow, tb);
-        let bw = self.battery_w();
-        let bx = overflow.right + if bw > 0.0 { 4.0 } else { 0.0 };
-        let battery = rect(bx, tt, bx + bw, tb);
-        let cw = if self.cfg.show_clock { self.clock_w + 4.0 } else { 0.0 };
-        let cx = battery.right + if cw > 0.0 { 4.0 } else { 0.0 };
-        let clock = rect(cx, tt, cx + cw, tb);
-        let panel = rect(r0.min(b0) - p, pt, divider - g + self.tray_w() + p, pb);
-        let top = icons.iter().map(|r| r.top).fold(start.top.min(pt), f32::min);
+        let divider = (rest_div + shift).max(last + g);
+        let mut x = divider + 1.0 + g;
+        let mut right = x;
+        let [overflow, battery, clock] = [0, 1, 2].map(|k| {
+            let (w, z) = (tray_w[k] * tray_z[k], tray_z[k]);
+            if w <= 0.0 {
+                return rect(right, pb - p, right, pb - p);
+            }
+            let bottom = pb - p - lift(z);
+            let r = rect(x, bottom - s * z, x + w, bottom);
+            right = r.right;
+            x = right + TRAY_GAP;
+            r
+        });
+        let panel = rect(r0.min(b0) - p, pt, right + p, pb);
+        let top = icons.iter().chain([&overflow, &battery, &clock]).map(|r| r.top).fold(start.top.min(pt), f32::min);
         Layout { hot: rect(panel.left, top - 2.0, panel.right, self.win.1), panel, start, icons, divider, overflow, battery, clock }
     }
 
@@ -518,11 +571,13 @@ impl Dock {
                 return Hit::Item(i);
             }
         }
-        if contains(&l.overflow, x, y) {
+        // Each pill reaches halfway into the gaps beside it, so moving between them doesn't flicker.
+        let on = |r: &Rect| x >= r.left - TRAY_GAP / 2.0 && x < r.right + TRAY_GAP / 2.0 && y >= r.top && y < r.bottom;
+        if on(&l.overflow) {
             Hit::Overflow
-        } else if self.battery.is_some() && contains(&l.battery, x, y) {
+        } else if self.battery.is_some() && on(&l.battery) {
             Hit::Battery
-        } else if self.cfg.show_clock && contains(&l.clock, x, y) {
+        } else if self.cfg.show_clock && on(&l.clock) {
             Hit::Clock
         } else {
             Hit::Panel
@@ -826,6 +881,8 @@ impl Dock {
         let dragging = self.press.as_ref().filter(|p| p.dragging).map(|p| p.index);
         let blur = self.blur_on();
         let (body_w, body_h) = self.battery_body();
+        let tray_w = self.tray_widths();
+        let clock_scale = self.clock_scale();
         let tray = self.tray_w() > 0.0;
         let accent = self.accent;
         let fg = unsafe { GetForegroundWindow() };
@@ -842,6 +899,9 @@ impl Dock {
 
         for (i, (it, r)) in self.items.iter().zip(&l.icons).enumerate() {
             g.icon(&it.key, *r, if dragging == Some(i) { 0.6 } else { 1.0 });
+            if it.unread > 0 && dragging != Some(i) {
+                draw_badge(g, *r, it.unread);
+            }
             // One pill per open window, at most 3, centred under the icon, each window keeping its place.
             // The window in front gets a wider pill in the accent color; past the third, the last pill stands for it.
             let n = it.order.len().min(3);
@@ -863,24 +923,29 @@ impl Dock {
         if tray {
             g.line(l.divider, l.panel.top + p, l.divider, l.panel.bottom - p, rgba(1.0, 1.0, 1.0, 0.22), 1.0);
         }
-        let hl = rgba(1.0, 1.0, 1.0, 0.12);
-        if hover == Hit::Overflow || self.overflow_open.is_some() {
-            g.fill_round(l.overflow, 8.0, hl);
-        }
-        draw_chevron(g, l.overflow, self.overflow_open.is_some());
+        // The ^, battery and clock each sit on a dark pill: the blurred panel is nearly clear, so white text
+        // would vanish over a white window. A pill is drawn at its normal size and scaled as a whole.
+        let pill = |r: Rect, w: f32| {
+            let z = (r.right - r.left) / w;
+            // Whole DIPs at normal size keep the battery's thin outline sharp.
+            let (x, y) = if z < 1.001 { (r.left.round(), r.top.round()) } else { (r.left, r.top) };
+            g.set_transform(z, x, y);
+            let local = rect(0.0, 0.0, w, s);
+            g.fill_round(local, s * 0.22, rgba(0.08, 0.08, 0.10, 0.60));
+            (local, z, x, y)
+        };
+        let (r, ..) = pill(l.overflow, tray_w[0]);
+        draw_chevron(g, r, self.overflow_open.is_some());
         if let Some(b) = self.battery {
-            let r = l.battery;
-            if hover == Hit::Battery {
-                g.fill_round(r, 8.0, hl);
-            }
+            let (r, ..) = pill(l.battery, tray_w[1]);
             draw_battery(g, r, b, &self.battery_text, self.battery_text_w, body_w, body_h);
         }
         if self.cfg.show_clock {
-            if hover == Hit::Clock {
-                g.fill_round(l.clock, 8.0, hl);
-            }
-            g.text(&self.clock, l.clock, Font::Label, WHITE);
+            let (r, z, x, y) = pill(l.clock, tray_w[2]);
+            g.set_transform(z * clock_scale, x, y);
+            g.text(&self.clock, rect(0.0, 0.0, r.right / clock_scale, r.bottom / clock_scale), Font::Label, WHITE);
         }
+        g.set_transform(1.0, 0.0, 0.0);
 
         // App name above the hovered icon; battery details above the battery.
         let tip = match (hover, dragging) {
@@ -904,6 +969,20 @@ impl Dock {
         }
         g.end()
     }
+}
+
+/// Unread count on an icon's top right corner, growing with the icon. Past 9 it says 9+, like the taskbar's.
+fn draw_badge(g: &Gfx, icon: Rect, n: u32) {
+    let text = if n > 9 { "9+".to_string() } else { n.to_string() };
+    let z = (icon.right - icon.left) / 48.0; // drawn for a 48 DIP icon
+    let (w, h) = (if n > 9 { 24.0 } else { 18.0 }, 18.0);
+    let (x, y) = (icon.right - (w - 4.0) * z, icon.top - 4.0 * z);
+    g.set_transform(z, x, y);
+    g.fill_round(rect(0.0, 0.0, w, h), h / 2.0, rgba(0.88, 0.11, 0.28, 1.0));
+    let k = 0.82; // the button font, a little smaller
+    g.set_transform(z * k, x, y);
+    g.text(&text, rect(0.0, 0.0, w / k, h / k), Font::Button, rgba(1.0, 1.0, 1.0, 1.0));
+    g.set_transform(1.0, 0.0, 0.0);
 }
 
 /// Windows logo: four blue tiles, lighter at the top, centred in the Start button.

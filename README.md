@@ -54,8 +54,9 @@ The dock looks for `dock.toml` next to the exe first, then in the folder you sta
 | `magnification` | 1.8 | How big icons grow under the mouse; 1.0 turns it off |
 | `autohide` | false | Slide the dock away until the mouse touches the bottom edge |
 | `blur` | true | Blurred see-through background behind the dock |
-| `show_clock` | true | Show the clock |
+| `show_clock` | true | Show the time and date |
 | `show_battery` | true | Show the battery icon and percentage (hidden automatically on PCs without a battery) |
+| `show_badges` | true | Show unread counts on app icons, for apps that put one in their window title, such as Slack (browsers are skipped) |
 | `start_with_windows` | false | true adds the dock to your startup apps (your user only); false removes it |
 | `apps` | Explorer, Edge, Terminal, Settings | Pinned apps, left to right |
 

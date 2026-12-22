@@ -8,6 +8,7 @@ pub struct Config {
     pub blur: bool,
     pub show_clock: bool,
     pub show_battery: bool,
+    pub show_badges: bool,
     pub start_with_windows: bool,
     pub apps: Vec<String>,
     path: PathBuf,
@@ -34,6 +35,7 @@ impl Config {
             blur: true,
             show_clock: true,
             show_battery: true,
+            show_badges: true,
             start_with_windows: false,
             apps: Vec::new(),
             path: found.clone().unwrap_or(default_path),
@@ -68,6 +70,7 @@ impl Config {
                 "blur" => self.blur = on,
                 "show_clock" => self.show_clock = on,
                 "show_battery" => self.show_battery = on,
+                "show_badges" => self.show_badges = on,
                 "start_with_windows" => self.start_with_windows = on,
                 "apps" => {
                     self.apps.extend(strings);
@@ -92,12 +95,13 @@ impl Config {
              blur = {}                 # blurred see-through background\n\
              show_clock = {}\n\
              show_battery = {}         # battery icon and percentage (hidden on PCs without a battery)\n\
+             show_badges = {}          # unread counts on app icons, for apps that show one in their window title\n\
              start_with_windows = {}   # true adds the dock to your startup apps; false removes it\n\n\
              # Pinned apps, left to right. Single quotes keep backslashes as they are.\n\
              # Works with .exe, .lnk, %ENV% variables and Store apps (shell:AppsFolder\\<AppID>;\n\
              # run Get-StartApps in PowerShell to list the IDs). Apps that aren't installed are skipped.\n\
              apps = [\n{}]\n",
-            self.icon_size, self.magnification, self.autohide, self.blur, self.show_clock, self.show_battery, self.start_with_windows, apps
+            self.icon_size, self.magnification, self.autohide, self.blur, self.show_clock, self.show_battery, self.show_badges, self.start_with_windows, apps
         );
         let _ = std::fs::write(&self.path, text);
     }
