@@ -1,3 +1,4 @@
+[![Download Harbor](https://img.shields.io/github/v/release/shubhamcognito/harbor?label=Download&style=for-the-badge)](https://github.com/shubhamcognito/harbor/releases/latest)
 # Harbor
 
 A macOS-style dock for Windows that replaces the taskbar: sharp icons, magnification, running-app indicators, a
